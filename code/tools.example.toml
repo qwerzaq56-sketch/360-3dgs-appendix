@@ -1,0 +1,14 @@
+# Copy to tools.toml and fill in. Flags on the command line (--spirula ...) win over this file.
+
+# The trainer, SfM and the normal / depth maps (the paper's Spirula fork, see README "Spirula").
+spirula = "/path/to/spirula/spirula.exe"
+
+# IOPaint's command line, for LaMa on the part of the sky no photo saw (pip install iopaint; see README).
+# Without it sky_panorama.py fills that part with its plain fill and the panorama differs from the paper's.
+iopaint = "/path/to/iopaint-venv/Scripts/iopaint.exe"
+
+# The Python with masking/requirements.txt (torch, SAM 2, SAM 3). Default: the one running run_recipe.py.
+# masking_python = "/path/to/masking-venv/Scripts/python.exe"
+
+# The Python for the sky tools (numpy, opencv-python, pillow). Default: the one running run_recipe.py.
+# python = "/path/to/python"

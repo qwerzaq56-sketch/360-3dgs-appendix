@@ -1,0 +1,89 @@
+{
+  "name": "osmo360-sky-paper",
+  "title": "OSMO 360 dual fisheye, sky only (the paper's sky masks, masking tool v0.7.14)",
+  "description": "The preset the paper's sky masks were made with (masking tool v0.7.14, the same values in 0015 E1_C1, E1_C3, E2_A6, E2_A7L and 0022 E1_C1, E1_C3, E2_A1-A4, A6, A7): sky only, people and lens off. skyseg threshold 50, full-resolution edges, By Color rules picked from the data (auto) with these samples, SAM 2 finish, bluish floaters filled, SAM 3 'building' taken out of the sky.",
+  "checked_on": [],
+  "person": null,
+  "lens": null,
+  "sky": {
+    "threshold": 50.0,
+    "grow": 0,
+    "top_only": false,
+    "refine": true,
+    "edges": true,
+    "max_side": 1024,
+    "model_input": 640,
+    "color": {
+      "color_action": "both",
+      "color_band": 30,
+      "color_band_on": true,
+      "color_samples": [
+        [
+          133,
+          171,
+          216
+        ],
+        [
+          175,
+          201,
+          226
+        ],
+        [
+          175,
+          203,
+          242
+        ],
+        [
+          121,
+          170,
+          229
+        ],
+        [
+          148,
+          185,
+          238
+        ],
+        [
+          143,
+          196,
+          236
+        ],
+        [
+          163,
+          212,
+          253
+        ],
+        [
+          136,
+          198,
+          249
+        ]
+      ],
+      "color_samples_out": [],
+      "color_tol": 7,
+      "color_tol_out": 30,
+      "color_use": true,
+      "color_not": false,
+      "bright_range": [
+        205,
+        255
+      ],
+      "bright_use": true,
+      "bright_not": false,
+      "range_join": "or",
+      "color_invert": false
+    },
+    "tree_tips": false,
+    "auto_rules": true,
+    "auto_blue": true,
+    "remove_labels": [
+      "building"
+    ],
+    "remove_threshold": 0.4,
+    "sam3_sky": 0,
+    "sam3_sky_threshold": 0.3,
+    "floaters": true,
+    "outside_trees": 0,
+    "wires": 0
+  }
+}

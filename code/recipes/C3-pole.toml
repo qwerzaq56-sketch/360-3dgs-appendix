@@ -1,0 +1,6 @@
+# C3 with the re-made scene 0022 masks: the selfie stick found as "black pole" (masking/README.md), the rest as C3.
+base = "C3.toml"
+title = "sky background + depth starting points, stick found as black pole"
+
+[masks]
+preset = "presets/osmo360-selfie-stick-pole.json"

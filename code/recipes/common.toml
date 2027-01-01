@@ -1,0 +1,50 @@
+# What every condition shares (the paper's E1 runs). C0.toml .. C3.toml change only what differs.
+# Paths in [masks] are relative to masking/.
+
+[frames]
+skip = 12                   # video only: every 12th frame of each lens (spirula sam extract --skip 12 --sync)
+
+[masks]
+preset = "presets/osmo360-selfie-stick-picture.json"     # people + selfie stick (fixed picture) + lens edge
+sky_preset = "presets/osmo360-sky-paper.json"            # sky (white = sky)
+
+[sfm]                       # spirula sfm auto
+data_type = "video"
+quality = "high"
+camera_model = "thin-prism-fisheye"
+rig = "dual-fisheye=cam0,cam1"
+sequence = "cam0,cam1"
+
+[geometry]                  # spirula geometry --depth: normal and depth maps (MoGe-2 ViT-B normal, the default model)
+model = ""
+
+[sky_points]                # filter_sky_points.py: drop SfM points seen as sky in more than max_sky of their views
+on = false
+max_sky = 0.5
+
+[ground_points]             # filter_ground_points.py, then the depth-map rule (pipeline/sb/depthcut.py)
+on = false
+depth = 0.15                # deeper than 0.15 x camera height under the walked floor
+reach = 0.0                 # anywhere (not only near the path)
+judge = {}                  # depthcut.JUDGE as it is
+
+[sky_pano]                  # sky_panorama.py (8192 wide, LaMa for the unseen part) + the training background
+on = false
+config = "recommended"
+
+[seed]                      # pipeline/seed_depth.py: SfM points + depth points
+on = false
+
+[train]                     # spirula train
+preset = "360-camera"
+iterations = 30000
+cap_max = 2000000
+steps_per_save = 2000
+cache_images = "cpu"
+train_resolution_divisor = 1.3
+normal_weight = 0.01
+depth_weight = 0.01
+supervision_warmup_share = 0.5          # the maps count from half the steps on (15000 of 30000)
+sky_alpha_weight = 0.1
+sky_erode = 4
+sky_band = 12

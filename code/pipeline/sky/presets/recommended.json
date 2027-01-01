@@ -1,0 +1,11 @@
+{
+ "_note": "settings the panorama studies settled on (0022, 2026-10-07). Loaded when no --config is given; edit here when the studies change them, not in sky_panorama.py",
+ "width": 8192,
+ "seams": "cut",
+ "zenith": 80,
+ "below": "inpaint",
+ "inpaint_grow": 48,
+ "forest": 0.6,
+ "forest_max": 10,
+ "skybox": "sky_pano_mirror.webp"
+}

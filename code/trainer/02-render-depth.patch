@@ -1,0 +1,647 @@
+diff --git a/docs/notes/render-cli.md b/docs/notes/render-cli.md
+index 8178c6ea..288c7497 100644
+--- a/docs/notes/render-cli.md
++++ b/docs/notes/render-cli.md
+@@ -8,6 +8,7 @@ render evaluation) or rendering one view on request.
+ spirula render [<preset>] --data <dataset> --init-ply <model.ply> --out <dir>
+                [--images all|every:N|name,name,...|@list.txt] [--gt 0|1] [--serve 0|1]
+                [--contrib <file>] [--bake-normals <file> [--normal-dir normals] [--bake-normals-vdn 1]]
++               [--depth 1] [--splat-weights <dir>]
+                [any `spirula train` flag]
+ ```
+ 
+@@ -28,6 +29,46 @@ For each image, named after its path under the image folder, without extension:
+ 
+ An image split into faces (fisheye, equirect) writes one set per face, `_f<k>`.
+ 
++## `--depth 1`
++
++Feature `render-depth`. Also writes, per view, three `H x W` float32 `.npy` files in the
++dataset's units:
++
++| file | content |
++|---|---|
++| `<out>/depth/<name>.npy` | expected depth `sum(w t) / sum(w)`, `w = alpha * T` |
++| `<out>/median/<name>.npy` | depth where the transmittance crosses 1/2 (0 if it never does) |
++| `<out>/invdepth/<name>.npy` | expected inverse depth `sum(w / t) / sum(w)` |
++
++Scale a parallax by the inverse depth: a camera step moves each splat's image
++in proportion to `1 / t`, so a blended pixel moves by the `w`-weighted mean of
++`1 / t`, which `1 / depth` understates when near and far splats share the
++pixel. Vulkan backend only.
++
++`t` is the splat's depth along the pixel ray: for the `3dgs` and `mip`
++primitives the distance from the camera center to the splat's mean
++(`length(mean_c)`), for `3dgut` the ray parameter of the splat's peak along
++the ray. The expected depth is the linear average even when the preset trains
++with a depth distortion term (which otherwise renders `exp(E[log t])`).
++Pixels with no coverage read 0; mask them with `alpha/`.
++
++## `--splat-weights <dir>`
++
++Feature `render-splat-weights`. Also writes, per image, which splats it sees
++inside a weight map and how much:
++
++| file | content |
++|---|---|
++| `<out>/splat_id/<name>.npy` | uint32 `[K]`: splats (PLY order) with a nonzero sum |
++| `<out>/splat_w/<name>.npy` | float32 `[K]`: `sum over pixels of m * alpha * T` |
++
++`m` is `<dir>/<face name>.png` (8-bit gray / 255, nearest-sampled to the
++render size), one per rendered face, named like the render (`<name>` or
++`<name>_f<k>`); a missing map is an error. The faces of a split image share
++one center and sum into one set. With `m` = 1 everywhere, `splat_w` summed
++over splats equals the coverage `1 - T` summed over pixels. Same raster
++backward as `--contrib` (Sum fold instead of Max).
++
+ ## `--contrib <file>`
+ 
+ Writes no images. For each splat, in the PLY's order, the largest weight
+diff --git a/src/app/Main.cpp b/src/app/Main.cpp
+index 76fd78ab..b6d91e2b 100644
+--- a/src/app/Main.cpp
++++ b/src/app/Main.cpp
+@@ -212,7 +212,7 @@ int main(int argc, char** argv) {
+         }
+         if (a == "--version" || a == "-v") {
+             // Fork: what the batch tool may rely on.
+-            std::printf("%s\ncli contract 1 features: contrib bake-normals bake-normals-split bake-normals-vdn\n", SS_VERSION);
++            std::printf("%s\ncli contract 1 features: contrib bake-normals bake-normals-split bake-normals-vdn render-depth render-splat-weights\n", SS_VERSION);
+             return 0;
+         }
+     }
+diff --git a/src/app/cli/Render.cpp b/src/app/cli/Render.cpp
+index e1d297d9..5249fe9d 100644
+--- a/src/app/cli/Render.cpp
++++ b/src/app/cli/Render.cpp
+@@ -10,6 +10,7 @@
+ #include "app/TrainerCore.h"
+ #include "checkpoint/SplatPly.h"
+ #include "engine/Engine.h"
++#include "external/npy.hpp"
+ #include "external/stb_image.h"
+ #include "external/stb_image_write.h"
+ 
+@@ -167,8 +168,9 @@ struct Renderer {
+     fs::path root;                  // the image folder
+     std::vector<std::string> keys;  // per dataset index
+     LossConfig loss;
+-    std::vector<float> rgb, Ts, gt;
++    std::vector<float> rgb, Ts, gt, depth, median;  // median: B median planes, then B inverse
+     std::vector<float> contrib;  // --contrib: per splat, max alpha * T over every view so far
++    std::vector<float> splatw, wmap;  // --splat-weights: this image's per-splat sums, the map
+     bool bake = false;           // --bake-normals: the engine sums on the device
+     bool split = false;          // faces read the normal the engine warped (has_normal)
+     std::vector<float> nmap, gt_n;
+@@ -366,15 +368,26 @@ struct Renderer {
+                 }
+                 rgb.resize((size_t)(B * H * W * C));
+                 Ts.resize((size_t)(B * H * W));
++                if (opt.depth) {
++                    depth.assign((size_t)(B * H * W), 0.0f);
++                    median.assign((size_t)(2 * B * H * W), 0.0f);
++                }
++                const TorchTensorView none{0, 0, {}};
+                 engine_copy_render_to_host(
+                     TorchTensorView{(uint64_t)(uintptr_t)rgb.data(), 4, {B, H, W, C}},
+-                    TorchTensorView{0, 0, {}},
++                    opt.depth ? TorchTensorView{(uint64_t)(uintptr_t)depth.data(), 4, {B, H, W, 1}} : none,
+                     TorchTensorView{(uint64_t)(uintptr_t)Ts.data(), 4, {B, H, W, 1}},
+-                    TorchTensorView{0, 0, {}}, TorchTensorView{0, 0, {}});
++                    none,
++                    opt.depth ? TorchTensorView{(uint64_t)(uintptr_t)median.data(), 4, {2 * B, H, W, 1}} : none);
+                 if (opt.gt) {
+                     gt.resize(rgb.size());
+                     engine_copy_gt_rgb_to_host(TorchTensorView{(uint64_t)(uintptr_t)gt.data(), 4, {B, H, W, C}});
+                 }
++                if (!opt.splat_weights.empty()) {
++                    if (pi == 0) splatw.assign((size_t)engine_get_cur_num_splats(), 0.0f);
++                    weight_map(index, face, B, H, W, npass == 1 && B == 1);
++                    engine_contribution_sum(wmap.data(), splatw.data(), (int64_t)splatw.size());
++                }
+             }
+             const bool single = npass == 1 && B == 1;
+             for (int64_t v = 0; v < B; v++, face++) {
+@@ -391,6 +404,19 @@ struct Renderer {
+                 if (opt.gt)
+                     png.add(fs::path(opt.out) / "gt" / file, to_bytes(gt.data() + (size_t)v * px * C, px * C),
+                             (int)W, (int)H, (int)C);
++                if (opt.depth) {
++                    const std::string stem = single ? base : name;
++                    const std::pair<const char*, const float*> planes[] = {
++                        {"depth", depth.data() + (size_t)v * px},
++                        {"median", median.data() + (size_t)v * px},
++                        {"invdepth", median.data() + (size_t)(B + v) * px}};
++                    for (const auto& [dir, src] : planes) {
++                        const fs::path p = fs::path(opt.out) / dir / (stem + ".npy");
++                        fs::create_directories(p.parent_path());
++                        npy::npy_data_ptr<float> d{src, {(unsigned long)H, (unsigned long)W}, false};
++                        npy::write_npy(p.string(), d);
++                    }
++                }
+                 std::ostringstream j;
+                 j << "{\"index\": " << index << ", \"image\": \"" << json_escape(keys[(size_t)index])
+                   << "\", \"face\": " << face << ", \"name\": \"" << json_escape(name)
+@@ -398,9 +424,52 @@ struct Renderer {
+                 pending.back() = j.str();
+             }
+         }
++        if (!opt.splat_weights.empty()) write_splat_weights(stem_of(keys[(size_t)index]));
+         out = std::move(pending);
+         return out;
+     }
++
++    // wmap [B, H, W] for faces k0.. of image `index`: <splat_weights>/<name>.png,
++    // gray / 255, nearest-sampled to the render size.
++    void weight_map(int index, int k0, int64_t B, int64_t H, int64_t W, bool single) {
++        wmap.assign((size_t)(B * H * W), 0.0f);
++        const std::string base = stem_of(keys[(size_t)index]);
++        for (int64_t v = 0; v < B; v++) {
++            const std::string name = single ? base : base + "_f" + std::to_string(k0 + v);
++            const fs::path file = fs::path(opt.splat_weights) / (name + ".png");
++            int mw = 0, mh = 0;
++            const std::vector<uint8_t> m8 = load_png(file, 1, mw, mh);
++            if (m8.empty()) throw std::runtime_error("cannot read weight map " + file.string());
++            for (int64_t y = 0; y < H; y++) {
++                const int64_t my = std::min<int64_t>(mh - 1, (int64_t)((y + 0.5) * mh / H));
++                for (int64_t x = 0; x < W; x++) {
++                    const int64_t mx = std::min<int64_t>(mw - 1, (int64_t)((x + 0.5) * mw / W));
++                    wmap[(size_t)((v * H + y) * W + x)] = m8[(size_t)(my * mw + mx)] / 255.0f;
++                }
++            }
++        }
++    }
++
++    // The splats with a nonzero sum: splat_id/<name>.npy (uint32, PLY order)
++    // and splat_w/<name>.npy (float32), one entry each.
++    void write_splat_weights(const std::string& name) {
++        std::vector<uint32_t> id;
++        std::vector<float> w;
++        for (size_t i = 0; i < splatw.size(); i++)
++            if (splatw[i] > 0.0f) {
++                id.push_back((uint32_t)i);
++                w.push_back(splatw[i]);
++            }
++        const unsigned long k = (unsigned long)id.size();
++        const fs::path pi = fs::path(opt.out) / "splat_id" / (name + ".npy");
++        const fs::path pw = fs::path(opt.out) / "splat_w" / (name + ".npy");
++        fs::create_directories(pi.parent_path());
++        fs::create_directories(pw.parent_path());
++        npy::npy_data_ptr<uint32_t> di{id.data(), {k}, false};
++        npy::write_npy(pi.string(), di);
++        npy::npy_data_ptr<float> dw{w.data(), {k}, false};
++        npy::write_npy(pw.string(), dw);
++    }
+ };
+ 
+ }  // namespace
+@@ -436,6 +505,7 @@ int run_render(TrainerSession& session, const RenderOptions& opt) {
+     stbi_write_png_compression_level = 2;  // speed over size: these are working files
+     PngWriter png(std::max(2u, std::min(6u, std::thread::hardware_concurrency() / 2)));
+     Renderer r(session, opt, png);
++    engine_set_preview_depth(opt.depth);
+ 
+     if (opt.serve) {
+         std::printf("ready %zu\n", r.keys.size());
+diff --git a/src/app/cli/Render.h b/src/app/cli/Render.h
+index f826fa1a..cd50834f 100644
+--- a/src/app/cli/Render.h
++++ b/src/app/cli/Render.h
+@@ -3,7 +3,7 @@
+ // `spirula render`: a trained model seen from a dataset's cameras, nothing
+ // trained. Takes `spirula train`'s flags, so the dataset and its frame are
+ // read exactly as training reads them, plus --out, --images, --gt, --serve,
+-// --contrib, --bake-normals.
++// --contrib, --bake-normals, --depth, --splat-weights.
+ // Outputs and the --serve protocol: docs/notes/render-cli.md.
+ 
+ #include <string>
+@@ -21,6 +21,8 @@ struct RenderOptions {
+     std::string bake_normals;  // per-splat N x 10 normal sums file instead of images
+     std::string normal_dir = "normals";
+     bool bake_vdn = false;     // N x 28: also the view-direction sums (render-cli.md)
++    bool depth = false;        // depth/, median/, invdepth/ float32 .npy per view
++    std::string splat_weights;  // folder of per-view weight maps: splat_id/, splat_w/ .npy per image
+ };
+ 
+ // After session.setup_engine() with num_iterations 0 and eval_mode "all".
+diff --git a/src/app/cli/main.cpp b/src/app/cli/main.cpp
+index 81eb8fbc..1d5bbb79 100644
+--- a/src/app/cli/main.cpp
++++ b/src/app/cli/main.cpp
+@@ -497,7 +497,7 @@ int spirula_train_main(int argc, char** argv) {
+             }
+             if (g_render && (arg == "--out" || arg == "--images" || arg == "--gt" || arg == "--serve"
+                              || arg == "--contrib" || arg == "--bake-normals" || arg == "--normal-dir"
+-                             || arg == "--bake-normals-vdn")) {
++                             || arg == "--bake-normals-vdn" || arg == "--depth" || arg == "--splat-weights")) {
+                 if (i + 1 >= argc) throw std::runtime_error(arg + ": missing value");
+                 const std::string v = argv[++i];
+                 if (arg == "--out") render_opt.out = v;
+@@ -507,6 +507,8 @@ int spirula_train_main(int argc, char** argv) {
+                 else if (arg == "--bake-normals") render_opt.bake_normals = v;
+                 else if (arg == "--normal-dir") render_opt.normal_dir = v;
+                 else if (arg == "--bake-normals-vdn") render_opt.bake_vdn = v == "1" || v == "true";
++                else if (arg == "--depth") render_opt.depth = v == "1" || v == "true";
++                else if (arg == "--splat-weights") render_opt.splat_weights = v;
+                 else render_opt.serve = v == "1" || v == "true";
+                 continue;
+             }
+diff --git a/src/backend/vulkan/kernels/RasterizeFwd.cpp b/src/backend/vulkan/kernels/RasterizeFwd.cpp
+index ef7b72da..fc096fc8 100644
+--- a/src/backend/vulkan/kernels/RasterizeFwd.cpp
++++ b/src/backend/vulkan/kernels/RasterizeFwd.cpp
+@@ -58,7 +58,7 @@ uint32_t dist_spec(DistortionType dist_type) {
+ RasterOutputs alloc_raster_outputs(int64_t batch, uint32_t image_height,
+                                    uint32_t image_width,
+                                    DistortionType dist_type,
+-                                   bool output_median) {
++                                   int output_median) {
+     RasterOutputs o;
+     RenderOutput::resize<RenderOutputType::RGB_D>(
+         o.renders, batch, image_height, image_width, PoolSlot::Renders);
+@@ -74,8 +74,9 @@ RasterOutputs alloc_raster_outputs(int64_t batch, uint32_t image_height,
+     o.last_ids.resize(PoolSlot::RenderLastIds, batch, image_height,
+                       image_width);
+     if (output_median)
+-        o.render_median.resize(PoolSlot::RenderMedian, batch, image_height,
+-                               image_width);
++        o.render_median.resize(PoolSlot::RenderMedian,
++                               output_median == 2 ? 2 * batch : batch,
++                               image_height, image_width);
+     return o;
+ }
+ 
+@@ -112,7 +113,7 @@ launch_raster_2d_fwd(
+     const DeviceTensor3D<int32_t>& tile_offsets,
+     const DeviceVector<int32_t>& flatten_ids,
+     int macro_log2,
+-    DistortionType dist_type, bool output_median) {
++    DistortionType dist_type, int output_median) {
+     const int64_t batch = tile_offsets.size<0>();
+     const uint32_t tile_height = (uint32_t)tile_offsets.size<1>();
+     const uint32_t tile_width = (uint32_t)tile_offsets.size<2>();
+@@ -142,7 +143,7 @@ launch_raster_2d_fwd(
+     p.macro_log2 = (uint32_t)macro_log2;
+ 
+     backend::vk::SpecList spec{0u, dist_spec(dist_type),
+-                               output_median ? 1u : 0u};
++                               (uint32_t)output_median};
+     static_assert(sizeof(RasterFwd2dParams) <= 128,
+                   "must stay under the push-constant floor");
+     dispatch_raster_push("rasterize_fwd.rasterize_fwd_2d", spec,
+@@ -174,7 +175,7 @@ std::tuple<
+     const DeviceVector<int32_t> flatten_ids,
+     int macro_log2,
+     DistortionType dist_type,
+-    bool output_median
++    int output_median
+ ) {
+     // The 2D fragment reads only the screen buffer; num_splats /
+     // gaussian_ids / splats_w never reach the kernel (as in the CUDA path).
+@@ -201,7 +202,7 @@ std::tuple<
+     const DeviceVector<int32_t> flatten_ids,
+     int macro_log2,
+     DistortionType dist_type,
+-    bool output_median
++    int output_median
+ ) {
+     (void)num_splats; (void)splats_w; (void)gaussian_ids;
+     return launch_raster_2d_fwd(splats_s, image_width, image_height,
+@@ -234,7 +235,7 @@ std::tuple<
+     const DeviceVector<int32_t> flatten_ids,
+     int macro_log2,
+     DistortionType dist_type,
+-    bool output_median
++    int output_median
+ ) {
+     const vkk::CamDistSpec cd = vkk::cam_dist_spec(camera_model, distortion);
+ 
+@@ -281,7 +282,7 @@ std::tuple<
+     // Spec IDs: 0 = camera model, 1 = dist type, 2 = median,
+     // 3 = kRasterPacked (gaussian_ids present), 4 = distortion tier.
+     backend::vk::SpecList spec{cd.cam, dist_spec(dist_type),
+-                               output_median ? 1u : 0u,
++                               (uint32_t)output_median,
+                                gaussian_ids.data_ptr() ? 1u : 0u, cd.dist};
+     dispatch_raster("rasterize_fwd.rasterize_fwd_3dgut", spec,
+                     (uint32_t)batch, tile_width, tile_height, macro_log2, &p,
+diff --git a/src/backend/vulkan/shaders/rasterize_fwd.slang b/src/backend/vulkan/shaders/rasterize_fwd.slang
+index 16a25dd5..528edaee 100644
+--- a/src/backend/vulkan/shaders/rasterize_fwd.slang
++++ b/src/backend/vulkan/shaders/rasterize_fwd.slang
+@@ -36,6 +36,7 @@
+ const int kCameraModel = 0;
+ [SpecializationConstant]
+ const int kDistType = 0;
++// 2: median plus E_w[1/t] in the median buffer's second half (render --depth)
+ [SpecializationConstant]
+ const int kOutputMedian = 0;
+ // gaussian_ids present (packed projection); spec-folded so the null pointer
+@@ -75,7 +76,7 @@ struct RasterFwd2dParams {
+     int* out_last_ids;   // [I,H,W]
+     float* dist_rgb;     // [I,H,W,3], kDistType == 2 only
+     float* dist_depth;   // [I,H,W],   kDistType != 0 only
+-    float* out_median;   // [I,H,W],   kOutputMedian only
++    float* out_median;   // [I,H,W] ([2I,H,W] at 2), kOutputMedian only
+     uint32_t I;
+     uint32_t n_isects;
+     uint32_t width;
+@@ -112,6 +113,7 @@ void rasterize_fwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+     uint cur_idx = 0;
+ 
+     float median_depth = 0.0f;
++    float pix_inv = 0.0f;
+     float median_prev_z = 0.0f;
+     float median_prev_T = 1.0f;
+ 
+@@ -238,6 +240,8 @@ void rasterize_fwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                 }
+                 pix_rgb += color_rgb * vis;
+                 pix_depth += acc_depth * vis;
++                if (kOutputMedian == 2)
++                    pix_inv += vis / max(color_depth, 1e-10f);
+                 cur_idx = uint(batch_start) + t;
+                 T = next_T;
+             } else {
+@@ -251,6 +255,9 @@ void rasterize_fwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+         p.out_T[pix_id_global] = T;
+         if (kOutputMedian != 0)
+             p.out_median[pix_id_global] = median_depth;
++        if (kOutputMedian == 2)
++            p.out_median[pix_id_global + p.I * p.height * p.width] =
++                pix_inv / max(1.0f - T, 1e-10f);
+         // distortion: closed form D = W*S - C^2, evaluated before the depth
+         // channel of C is normalized below
+         if (kDistType != 0) {
+@@ -374,6 +381,7 @@ void rasterize_fwd_3dgut(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+     uint cur_idx = 0;
+ 
+     float median_depth = 0.0f;
++    float pix_inv = 0.0f;
+     float median_prev_z = 0.0f;
+     float median_prev_T = 1.0f;
+ 
+@@ -496,6 +504,8 @@ void rasterize_fwd_3dgut(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                 }
+                 pix_rgb += color_rgb * vis;
+                 pix_depth += acc_depth * vis;
++                if (kOutputMedian == 2)
++                    pix_inv += vis / max(color_depth, 1e-10f);
+                 cur_idx = uint(batch_start) + t;
+                 T = next_T;
+             } else {
+@@ -509,6 +519,9 @@ void rasterize_fwd_3dgut(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+         p.out_T[pix_id_global] = T;
+         if (kOutputMedian != 0)
+             p.out_median[pix_id_global] = median_depth;
++        if (kOutputMedian == 2)
++            p.out_median[pix_id_global + p.I * p.height * p.width] =
++                pix_inv / max(1.0f - T, 1e-10f);
+         if (kDistType != 0) {
+             float W = 1.0f - T;
+             if (kDistType == 2) {
+diff --git a/src/engine/Engine.h b/src/engine/Engine.h
+index d4041209..1ddedad6 100644
+--- a/src/engine/Engine.h
++++ b/src/engine/Engine.h
+@@ -140,7 +140,7 @@ void forward_3dgs(
+     std::string primitive,
+     int sh_degree,
+     bool packed,
+-    bool output_median = false,
++    int output_median = 0,  // 0 | 1 median | 2 median + E_w[1/t] after it
+     int dist_type = 0  // DistortionType (0=None,1=D,2=RGB_D,3=DN,4=RGB_DN)
+ );
+ 
+@@ -213,6 +213,10 @@ void engine_backward_from_render_grad(
+ // raster backward with zero cotangents (spirula render --contrib).
+ void engine_contribution_max(float* acc, int64_t n);
+ 
++// Each splat's sum over the pixels of the last forward of map * alpha * T,
++// added into host `acc` [n]; map is host [C, H, W] (render --splat-weights).
++void engine_contribution_sum(const float* map, float* acc, int64_t n);
++
+ // render --bake-normals, Vulkan only; sums stay on the device between views.
+ // add takes `map` [C, H, W, 4] (weight, world normal) and, with `vdn`, the
+ // views' shared camera center (train frame); read copies [n, 10 or 28].
+@@ -517,6 +521,10 @@ int engine_preview_forward(int index, std::string primitive, int sh_degree,
+                            const LossConfig& loss, int pass = 0,
+                            int* out_passes = nullptr);
+ 
++// On: later preview forwards emit the linear expected depth (no log-space
++// distortion form), the median depth and E_w[1/t] (render --depth).
++void engine_set_preview_depth(bool on);
++
+ // --- Debug rendering ---
+ 
+ void engine_debug_forward(
+diff --git a/src/engine/EngineDataManager.cpp b/src/engine/EngineDataManager.cpp
+index 34c1a4c9..51f27afe 100644
+--- a/src/engine/EngineDataManager.cpp
++++ b/src/engine/EngineDataManager.cpp
+@@ -491,7 +491,8 @@ static int _install_and_forward(const DecodedBatch& b, std::string primitive,
+                                 int sh_degree, bool packed,
+                                 bool with_geometry = false,
+                                 bool input_depth_is_ray_depth = true,
+-                                int dist_type = 0, int pass = 0) {
++                                int dist_type = 0, int pass = 0,
++                                int output_median = 0) {
+     const bool geom = with_geometry;
+     if (b.K <= 1 && b.input_source_models.empty()) {
+         set_camera_params((int)b.width, (int)b.height,
+@@ -537,12 +538,12 @@ static int _install_and_forward(const DecodedBatch& b, std::string primitive,
+             b.input_source_models_view, b.input_source_params_view,
+             _slice_rows(b.face_axes_view, k0, Kc));
+         forward_3dgs(std::move(primitive), sh_degree, packed,
+-                     /*output_median=*/false, dist_type);
++                     output_median, dist_type);
+         return _batch_views(b, pass);
+     }
+ 
+     forward_3dgs(std::move(primitive), sh_degree, packed,
+-                 /*output_median=*/false, dist_type);
++                 output_median, dist_type);
+     return _batch_views(b, pass);
+ }
+ 
+@@ -567,6 +568,10 @@ int engine_eval_forward(std::string primitive, int sh_degree, bool packed) {
+     return _install_and_forward(b, std::move(primitive), sh_degree, packed);
+ }
+ 
++static bool g_preview_depth = false;
++
++void engine_set_preview_depth(bool on) { g_preview_depth = on; }
++
+ int engine_preview_forward(int index, std::string primitive, int sh_degree,
+                            bool packed, bool apply_color_correction,
+                            const LossConfig& loss, int pass, int* out_passes) {
+@@ -591,7 +596,7 @@ int engine_preview_forward(int index, std::string primitive, int sh_degree,
+     // With the geometry GT and the training step's distortion channels: this
+     // renders what the loss compares, so a loss map read off this forward
+     // carries the same terms the trainer's does.
+-    const DistortionType dist_type = engine_distortion_type(
++    const DistortionType dist_type = g_preview_depth ? DistortionType::None : engine_distortion_type(
+         engine_primitive_pixel_type(primitive),
+         loss.weights[(int)LossWeightIndex::RgbDistReg],
+         loss.weights[(int)LossWeightIndex::DepthDistReg],
+@@ -616,7 +621,7 @@ int engine_preview_forward(int index, std::string primitive, int sh_degree,
+     _install_and_forward(
+         b, std::move(primitive), sh_degree, packed,
+         /*with_geometry=*/true, loss.input_depth_is_ray_depth, (int)dist_type,
+-        pass);
++        pass, g_preview_depth ? 2 : 0);
+ 
+     if (apply_color_correction) {
+         const bool ppisp_after = engine().ppisp.enabled && !ppisp_in_forward;
+diff --git a/src/engine/EngineForward.cpp b/src/engine/EngineForward.cpp
+index 68b09f5d..51b6db1a 100644
+--- a/src/engine/EngineForward.cpp
++++ b/src/engine/EngineForward.cpp
+@@ -139,7 +139,7 @@ void forward_3dgs(
+     std::string primitive,   // "3dgs", "mip", "3dgut"
+     int sh_degree,
+     bool packed,
+-    bool output_median,      // also emit per-pixel median depth
++    int output_median,       // 1: per-pixel median depth, 2: and E_w[1/t]
+     int dist_type_int        // distortion channel set (DistortionType); emits D = W*S - C^2
+ ) {
+     const DistortionType dist_type = (DistortionType)dist_type_int;
+diff --git a/src/engine/EngineLoss.cpp b/src/engine/EngineLoss.cpp
+index 56c4c84f..584ce198 100644
+--- a/src/engine/EngineLoss.cpp
++++ b/src/engine/EngineLoss.cpp
+@@ -435,9 +435,13 @@ void engine_backward_from_render_grad(
+ }
+ 
+ 
+-void engine_contribution_max(float* acc, int64_t n) {
++// Raster backward of the last forward with zero cotangents, folding map[pix]
++// * alpha * T per splat by `mode`; map is host [C, H, W], null for ones.
++// Returns the per-splat result, at most n of them.
++static const std::vector<float>& _contribution(const char* who, const float* map,
++                                               DensifyAccumMode mode, int64_t n) {
+     if (std::get<0>(engine().fwd.renders).data_ptr() == nullptr)
+-        throw std::runtime_error("engine_contribution_max: forward_3dgs must be called first");
++        throw std::runtime_error(std::string(who) + ": forward_3dgs must be called first");
+     engine().grad.quantize_grad = false;
+     _alloc_grad_buffers();
+ 
+@@ -447,23 +451,35 @@ void engine_contribution_max(float* acc, int64_t n) {
+     TorchTensorView v_rgb   = _pool_tv_zero(PoolSlot::EngVRgb,   C, H, W, 3);
+     TorchTensorView v_depth = _pool_tv_zero(PoolSlot::EngVDepth, C, H, W, 1);
+     TorchTensorView v_Ts    = _pool_tv_zero(PoolSlot::EngVTs,    C, H, W, 1);
+-    // Weight map of ones: the accumulated score is the bare alpha * T.
+-    TorchTensorView ones = _pool_tv(PoolSlot::EngLossMap, C, H, W, 1);
++    TorchTensorView wmap = _pool_tv(PoolSlot::EngLossMap, C, H, W, 1);
+     static std::vector<float> host_ones;
+-    host_ones.assign((size_t)(C * H * W), 1.0f);
+-    backend::memcpy_sync((void*)std::get<0>(ones), host_ones.data(), host_ones.size() * sizeof(float),
++    if (map == nullptr) {
++        host_ones.assign((size_t)(C * H * W), 1.0f);
++        map = host_ones.data();
++    }
++    backend::memcpy_sync((void*)std::get<0>(wmap), map, (size_t)(C * H * W) * sizeof(float),
+                          backend::MemcpyKind::HostToDevice);
+-    _engine_raster_proj_backward(v_rgb, v_depth, v_Ts, DeviceTensor3D<float>(ones), DensifyAccumMode::Max);
++    _engine_raster_proj_backward(v_rgb, v_depth, v_Ts, DeviceTensor3D<float>(wmap), mode);
+ 
+     const DeviceVector<float>& w = engine().fwd.accum_weight;
+     if (w.data_ptr() == nullptr)
+-        throw std::runtime_error("engine_contribution_max: the raster backward kept no weights");
++        throw std::runtime_error(std::string(who) + ": the raster backward kept no weights");
+     const int64_t m = std::min<int64_t>(n, engine().cur_num_splats);
+     static std::vector<float> host;
+     host.resize((size_t)m);
+     backend::memcpy_sync(host.data(), (void*)w.data_ptr(), (size_t)m * sizeof(float),
+                          backend::MemcpyKind::DeviceToHost);
+-    for (int64_t i = 0; i < m; i++) acc[i] = std::max(acc[i], host[(size_t)i]);
++    return host;
++}
++
++void engine_contribution_max(float* acc, int64_t n) {
++    const std::vector<float>& host = _contribution("engine_contribution_max", nullptr, DensifyAccumMode::Max, n);
++    for (size_t i = 0; i < host.size(); i++) acc[i] = std::max(acc[i], host[i]);
++}
++
++void engine_contribution_sum(const float* map, float* acc, int64_t n) {
++    const std::vector<float>& host = _contribution("engine_contribution_sum", map, DensifyAccumMode::Sum, n);
++    for (size_t i = 0; i < host.size(); i++) acc[i] += host[i];
+ }
+ 
+ // The raster backward's own accum slot, which Normal mode leaves unzeroed.
+diff --git a/src/kernels/raster/RasterizationEval3DFwd.cu b/src/kernels/raster/RasterizationEval3DFwd.cu
+index f00a9da2..f7b6bf0f 100644
+--- a/src/kernels/raster/RasterizationEval3DFwd.cu
++++ b/src/kernels/raster/RasterizationEval3DFwd.cu
+@@ -200,8 +200,10 @@ std::tuple<
+     const DeviceVector<int32_t> flatten_ids,    // [n_isects]
+     int macro_log2,               // binning granularity
+     DistortionType dist_type,
+-    bool output_median
++    int output_median  // 0 | 1 median | 2 median + E_w[1/t] (Vulkan only)
+ ) {
++    if (output_median == 2)
++        throw std::runtime_error("rasterize_to_pixels_fwd: inverse depth is Vulkan only");
+     // Only None/D/RGB_D are instantiated for this RGB_D primitive; DN/RGB_DN
+     // require a normal-rendering primitive (add their cases + generator entries
+     // when one exists).
+diff --git a/src/kernels/raster/RasterizationEval3DFwd.cuh b/src/kernels/raster/RasterizationEval3DFwd.cuh
+index e69927d5..b18a2320 100644
+--- a/src/kernels/raster/RasterizationEval3DFwd.cuh
++++ b/src/kernels/raster/RasterizationEval3DFwd.cuh
+@@ -40,5 +40,5 @@ std::tuple<
+     const DeviceVector<int32_t> flatten_ids,    // [n_isects]
+     int macro_log2,               // binning granularity
+     DistortionType dist_type,
+-    bool output_median
++    int output_median  // 0 | 1 median | 2 median + E_w[1/t] (Vulkan only)
+ );
+diff --git a/src/kernels/raster/RasterizationFwd.cu b/src/kernels/raster/RasterizationFwd.cu
+index 0b141ef9..a2055bc7 100644
+--- a/src/kernels/raster/RasterizationFwd.cu
++++ b/src/kernels/raster/RasterizationFwd.cu
+@@ -169,8 +169,10 @@ std::tuple<
+     const DeviceVector<int32_t> flatten_ids,
+     int macro_log2,               // binning granularity
+     DistortionType dist_type,
+-    bool output_median
++    int output_median  // 0 | 1 median | 2 median + E_w[1/t] (Vulkan only)
+ ) {
++    if (output_median == 2)
++        throw std::runtime_error("rasterize_to_pixels_fwd: inverse depth is Vulkan only");
+     // Only None/D/RGB_D are instantiated (RGB_D primitive); DN/RGB_DN are
+     // placeholders until a normal-rendering primitive exists.
+ #define _DISPATCH_FWD(DT) (output_median ? \
+@@ -217,8 +219,10 @@ std::tuple<
+     const DeviceVector<int32_t> flatten_ids,
+     int macro_log2,               // binning granularity
+     DistortionType dist_type,
+-    bool output_median
++    int output_median  // 0 | 1 median | 2 median + E_w[1/t] (Vulkan only)
+ ) {
++    if (output_median == 2)
++        throw std::runtime_error("rasterize_to_pixels_fwd: inverse depth is Vulkan only");
+     // Only None/D/RGB_D are instantiated (RGB_D primitive); DN/RGB_DN are
+     // placeholders until a normal-rendering primitive exists.
+ #define _DISPATCH_FWD(DT) (output_median ? \
+diff --git a/src/kernels/raster/RasterizationFwd.cuh b/src/kernels/raster/RasterizationFwd.cuh
+index 0b981095..51eb8342 100644
+--- a/src/kernels/raster/RasterizationFwd.cuh
++++ b/src/kernels/raster/RasterizationFwd.cuh
+@@ -35,7 +35,7 @@ std::tuple<
+     const DeviceVector<int32_t> flatten_ids,
+     int macro_log2,               // binning granularity
+     DistortionType dist_type,
+-    bool output_median
++    int output_median  // 0 | 1 median | 2 median + E_w[1/t] (Vulkan only)
+ );
+ 
+ 
+@@ -59,5 +59,5 @@ std::tuple<
+     const DeviceVector<int32_t> flatten_ids,
+     int macro_log2,               // binning granularity
+     DistortionType dist_type,
+-    bool output_median
++    int output_median  // 0 | 1 median | 2 median + E_w[1/t] (Vulkan only)
+ );

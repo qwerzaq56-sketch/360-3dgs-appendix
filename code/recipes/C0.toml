@@ -1,0 +1,7 @@
+# C0: baseline. SfM points as they are, no sky background, no starting points beyond SfM.
+base = "common.toml"
+name = "C0"
+title = "baseline"
+
+[masks]
+sky_preset = ""             # no sky masks needed

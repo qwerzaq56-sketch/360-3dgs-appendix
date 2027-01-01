@@ -1,0 +1,13 @@
+# C2: depth starting points. The SfM points under the ground dropped, depth points added; no sky background.
+# The depth points are cast with the C3 model (sky and ground cuts), as in the paper, so C2 and C3 share them
+# and differ only in the SfM part and the background.
+base = "common.toml"
+name = "C2"
+title = "depth starting points"
+
+[ground_points]
+on = true
+
+[seed]
+on = true
+cast_cuts = ["sky", "ground"]

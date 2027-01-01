@@ -1,0 +1,10 @@
+# C1: fixed sky background. The SfM sky points dropped, the sky panorama drawn behind the scene in training.
+base = "common.toml"
+name = "C1"
+title = "sky background"
+
+[sky_points]
+on = true
+
+[sky_pano]
+on = true

@@ -1,0 +1,3166 @@
+diff --git a/cmake/SsApps.cmake b/cmake/SsApps.cmake
+index 01f3ff6e..a3ae9b58 100644
+--- a/cmake/SsApps.cmake
++++ b/cmake/SsApps.cmake
+@@ -85,7 +85,7 @@ if(SS_FONT_CJK STREQUAL "none")
+ endif()
+ 
+ # ---- trainer: no Python at runtime ----
+-list(APPEND SS_TOOL_SOURCES ${SS_SRC}/app/cli/main.cpp)
++list(APPEND SS_TOOL_SOURCES ${SS_SRC}/app/cli/main.cpp ${SS_SRC}/app/cli/Render.cpp)
+ list(APPEND SS_TOOL_DEFS SS_TOOL_TRAIN=1)
+ 
+ # ---- scene partitioning: split a dataset for training in parts, merge back ----
+diff --git a/docs/notes/render-cli.md b/docs/notes/render-cli.md
+new file mode 100644
+index 00000000..8178c6ea
+--- /dev/null
++++ b/docs/notes/render-cli.md
+@@ -0,0 +1,99 @@
++# `spirula render`
++
++A trained model rendered from a dataset's cameras, with nothing trained:
++for scoring a model against its photos outside the trainer (SplatDesk's
++render evaluation) or rendering one view on request.
++
++```
++spirula render [<preset>] --data <dataset> --init-ply <model.ply> --out <dir>
++               [--images all|every:N|name,name,...|@list.txt] [--gt 0|1] [--serve 0|1]
++               [--contrib <file>] [--bake-normals <file> [--normal-dir normals] [--bake-normals-vdn 1]]
++               [any `spirula train` flag]
++```
++
++It runs the trainer's setup with `num_iterations 0`, `eval_mode all`, the
++viewer off and `cap_max` raised to the PLY's splat count (the seed otherwise
++keeps only the `cap_max` most opaque), then renders each selected image
++through `engine_preview_forward`, the path the GUI's compare view takes. The
++DataManager decodes and warps the image as a training step does.
++
++For each image, named after its path under the image folder, without extension:
++
++| file | content |
++|---|---|
++| `<out>/render/<name>.png` | the render, sRGB 8-bit |
++| `<out>/alpha/<name>.png` | coverage, 1 - transmittance, 8-bit gray |
++| `<out>/gt/<name>.png` | with `--gt 1`: the ground truth the engine scores against |
++| `<out>/renders.json` | `{"images": [{index, image, face, name, width, height}, ...]}` |
++
++An image split into faces (fisheye, equirect) writes one set per face, `_f<k>`.
++
++## `--contrib <file>`
++
++Writes no images. For each splat, in the PLY's order, the largest weight
++`alpha * T` it reaches in any pixel of the selected images (occlusion
++included), as raw little-endian float32, one per splat. A splat at 0 adds
++nothing to any of those views: SplatDesk's F7 filter. It is the raster
++backward's `accum_weight` (Max mode) with zero cotangents and a weight map of
++ones (`engine_contribution_max`). With `cap_max` raised to the PLY's count the
++engine keeps the PLY's order.
++
++## `--bake-normals <file>`
++
++Writes no images (`--out` optional; without it nothing else is written).
++Gathers per-pixel normal maps onto the splats: for each splat, in the PLY's
++order, 10 little-endian float32, an N x 10 matrix:
++
++| lane | sum over the pixels of every selected image |
++|---|---|
++| 0 | `w` |
++| 1-3 | `w n` |
++| 4-9 | `w n n^T`, upper triangle: xx xy xz yy yz zz |
++
++`w = alpha * T * max(0, -n . ray)`; `n` is the pixel's normal in world
++coordinates. The splats' frame differs from the dataset's only by shift and
++scale (scene_transform.json), so `n` is in the dataset frame too.
++
++- Normal map: `<data>/<normal-dir>/<image stem>.png`, 8-bit, OpenCV camera
++  axes (x right, y down, z forward), RGB = (n + 1) * 127.5. `|n| < 0.5` is empty.
++- Mask: the training mask of the image, if any; `<= 127` is cut.
++- Size: the render runs at the normal maps' size (`train_resolution_divisor`
++  set from the first image with a map, floor rounding); maps and masks of
++  another size are sampled nearest.
++- Progress: `weighed i / n`, then `normals <N> splats -> <file>`.
++- Split cameras (fisheye or equirect faces; feature `bake-normals-split`):
++  the maps stay one per input image. The engine warps each into its faces as
++  `--normal-supervision` does, and the warped mask (FOV, sky) cuts. Unsplit
++  equirect is refused.
++- Vulkan backend only.
++
++`--bake-normals-vdn 1` (feature `bake-normals-vdn`) writes N x 28 for a
++view-dependent normal fit: lanes 0-9 as above, then, with `d` the unit vector
++from the camera center to the splat's center (dataset frame, one per image
++and splat; the faces of a split image share their center):
++
++| lane | sum |
++|---|---|
++| 10-12 | `w d` |
++| 13-18 | `w d d^T`, upper triangle: xx xy xz yy yz zz |
++| 19-27 | `w d_j n`, j outer: `d_x n` (x y z), `d_y n`, `d_z n` |
++
++A small kernel folds each call's 10 lanes into the 28 (`bake_normals.slang`),
++so the device holds both: 152 bytes per splat instead of 40.
++
++It is the raster backward's `accum_weight` in `Normal` mode, a 4-channel
++(weight, world normal) map in one pass per view; the sums stay on the device
++across views and are read once (`engine_bake_normals_begin/add/read`).
++
++## `--serve 1`
++
++Keeps the model loaded. Prints `ready <n>`, then answers one command per line
++on stdin:
++
++| command | answer |
++|---|---|
++| `render <name-or-index> ...` | `done <json>` per image face (the renders.json entry) |
++| `list` | `images ["cam0/a.jpg", ...]` |
++| `quit` | exits |
++
++A failure answers `error <message>` and the server keeps going.
+diff --git a/src/app/FrameDecode.h b/src/app/FrameDecode.h
+index a2c02bf0..8938cadd 100644
+--- a/src/app/FrameDecode.h
++++ b/src/app/FrameDecode.h
+@@ -14,11 +14,16 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <functional>
++#include <limits>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ namespace app {
+ 
++// Source frames, both ends inclusive.
++using IndexSpan = std::pair<int64_t, int64_t>;
++
+ // Which decoded frames are candidates and when a window is written.
+ struct SelectClock {
+     // A fixed rate is arithmetic on the index; `ends`, from the motion pass,
+@@ -26,8 +31,54 @@ struct SelectClock {
+     int keep = 0, skip = 1;
+     std::vector<int64_t> ends;
+     size_t next = 0;
++    // From limit(): the frames written, and the whole windows that reach them.
++    // Windows sit on the grid of frame 0, so a span picks what a whole-file
++    // run picks. Empty = the whole file.
++    std::vector<IndexSpan> write, decode;
++
++    void limit(std::vector<IndexSpan> spans) {
++        constexpr int64_t kOpen = std::numeric_limits<int64_t>::max();
++        std::sort(spans.begin(), spans.end());
++        write.clear();
++        for (const IndexSpan& s : spans) {
++            if (!write.empty() && s.first <= write.back().second + 1)
++                write.back().second = std::max(write.back().second, s.second);
++            else
++                write.push_back(s);
++        }
++        decode.clear();
++        for (const IndexSpan& s : write) {
++            int64_t lo, hi;
++            if (!ends.empty()) {
++                auto a = std::lower_bound(ends.begin(), ends.end(), s.first);
++                if (a == ends.end()) break;
++                lo = *a - std::max(keep, 1) + 1;
++                auto b = std::lower_bound(ends.begin(), ends.end(), s.second);
++                hi = b == ends.end() ? kOpen : *b;
++            } else {
++                lo = s.first / skip * skip;
++                hi = s.second >= kOpen - skip ? kOpen : s.second / skip * skip + skip - 1;
++            }
++            lo = std::max<int64_t>(lo, 0);
++            if (!decode.empty() && lo <= decode.back().second + 1)
++                decode.back().second = std::max(decode.back().second, hi);
++            else
++                decode.push_back({lo, hi});
++        }
++    }
++    static bool inside(const std::vector<IndexSpan>& v, int64_t i) {
++        if (v.empty()) return true;
++        for (const IndexSpan& s : v)
++            if (i >= s.first && i <= s.second) return true;
++        return false;
++    }
++    bool writes(int64_t i) const { return inside(write, i); }
++    bool past_end(int64_t i) const {
++        return !write.empty() && (decode.empty() || i > decode.back().second);
++    }
+ 
+     bool candidate(int64_t i) {
++        if (!inside(decode, i) || (!write.empty() && decode.empty())) return false;
+         if (!ends.empty()) {
+             while (next < ends.size() && ends[next] < i) ++next;
+             return next < ends.size() && i > ends[next] - std::max(keep, 1) &&
+@@ -52,7 +103,8 @@ void log_line(const FrameExtractSinks& sinks, const std::string& s);
+ // layout is measured in source pixels.
+ bool decode_lockstep_vulkan(const FrameExtractJob& o, const FrameExtractSinks& sinks,
+                             const std::vector<int>& tracks, bool convert,
+-                            const std::vector<int64_t>& plan, FrameExtractStats& t,
++                            const std::vector<int64_t>& plan,
++                            const std::vector<IndexSpan>& spans, FrameExtractStats& t,
+                             std::string& error, const InstantSink& on_frame);
+ bool measure_motion_vulkan(const FrameExtractJob& o, const FrameExtractSinks& sinks,
+                            int track, int tracks, MotionPlanInput& out,
+@@ -62,6 +114,7 @@ bool measure_motion_vulkan(const FrameExtractJob& o, const FrameExtractSinks& si
+ bool decode_lockstep_ffmpeg(const FrameExtractJob& o, const FrameExtractSinks& sinks,
+                             const VideoFacts& facts, const std::vector<int>& tracks,
+                             bool convert, const std::vector<int64_t>& plan,
++                            const std::vector<IndexSpan>& spans,
+                             FrameExtractStats& t, std::string& error,
+                             const InstantSink& on_frame);
+ bool measure_motion_ffmpeg(const FrameExtractJob& o, const FrameExtractSinks& sinks,
+diff --git a/src/app/FrameDecodeFfmpeg.cpp b/src/app/FrameDecodeFfmpeg.cpp
+index 3d6774fd..3dc7090a 100644
+--- a/src/app/FrameDecodeFfmpeg.cpp
++++ b/src/app/FrameDecodeFfmpeg.cpp
+@@ -174,10 +174,13 @@ bool measure_motion_ffmpeg(const FrameExtractJob& o, const FrameExtractSinks& si
+ bool decode_lockstep_ffmpeg(const FrameExtractJob& o, const FrameExtractSinks& sinks,
+                             const VideoFacts& facts, const std::vector<int>& tracks,
+                             bool convert, const std::vector<int64_t>& plan,
++                            const std::vector<IndexSpan>& spans,
+                             FrameExtractStats& t, std::string& error,
+                             const InstantSink& on_frame) {
+     const size_t n = tracks.size();
+     const int keep = o.keep;
++    SelectClock clock{o.keep, o.skip, plan, 0};
++    if (!spans.empty()) clock.limit(spans);
+     // A fixed rate is dropped by ffmpeg before the colour conversion, and the
+     // k-th picture out is the clock's k-th candidate. A plan is thousands of
+     // windows, too many for a filter expression, so every frame comes over.
+@@ -185,11 +188,22 @@ bool decode_lockstep_ffmpeg(const FrameExtractJob& o, const FrameExtractSinks& s
+     std::string select;
+     if (filtered) {
+         char b[96];
+-        if (keep == 0) std::snprintf(b, sizeof b, "select='not(mod(n,%d))'", o.skip);
+-        else
+-            std::snprintf(b, sizeof b, "select='lt(mod(n+%d,%d),%d)'", keep, o.skip,
+-                          keep);
++        if (keep == 0) std::snprintf(b, sizeof b, "not(mod(n,%d))", o.skip);
++        else std::snprintf(b, sizeof b, "lt(mod(n+%d,%d),%d)", keep, o.skip, keep);
+         select = b;
++        if (!clock.decode.empty()) {
++            // Filtered, not seeked to: `n` restarts at an input seek.
++            std::string any;
++            for (const IndexSpan& s : clock.decode) {
++                if (!any.empty()) any += "+";
++                any += s.second == std::numeric_limits<int64_t>::max()
++                           ? "gte(n," + std::to_string(s.first) + ")"
++                           : "between(n," + std::to_string(s.first) + "," +
++                                 std::to_string(s.second) + ")";
++            }
++            select = "(" + select + ")*(" + any + ")";
++        }
++        select = "select='" + select + "'";
+     }
+     const std::string filters =
+         join_filters({select, convert ? convert_filters(o) : "", "format=rgb24"});
+@@ -204,7 +218,6 @@ bool decode_lockstep_ffmpeg(const FrameExtractJob& o, const FrameExtractSinks& s
+ 
+     // Only the best instant of the window is held: the window's argmax, as the
+     // built-in decoder takes it, without keeping `keep` pictures a track.
+-    SelectClock clock{o.keep, o.skip, plan, 0};
+     std::vector<nn::Image> cur(n), best(n);
+     std::vector<double> score(n), score_ms(n);
+     std::vector<std::string> errs(n);
+@@ -220,7 +233,8 @@ bool decode_lockstep_ffmpeg(const FrameExtractJob& o, const FrameExtractSinks& s
+         }
+         int64_t next = i + 1;
+         if (filtered)
+-            while (!clock.candidate(next)) ++next;
++            while (!clock.past_end(next) && !clock.candidate(next)) ++next;
++        if (clock.past_end(next)) break;
+         const bool cand = filtered || clock.candidate(next);
+         const bool measure = cand && keep != 0;
+         auto read = [&](size_t k) {
+@@ -270,6 +284,8 @@ bool decode_lockstep_ffmpeg(const FrameExtractJob& o, const FrameExtractSinks& s
+             held = true;
+         }
+         if (!clock.step(i)) continue;
++        held = false;
++        if (!clock.writes(best_index)) continue;
+         std::string err;
+         if (!on_frame(best, best_index, err)) {
+             log_line(sinks, "frame " + std::to_string(best_index) + ": " + err);
+@@ -277,7 +293,6 @@ bool decode_lockstep_ffmpeg(const FrameExtractJob& o, const FrameExtractSinks& s
+             ++written;
+             if (sinks.progress) sinks.progress(t.written, t.decoded);
+         }
+-        held = false;
+     }
+     return true;
+ }
+diff --git a/src/app/FrameDecodeVulkan.cpp b/src/app/FrameDecodeVulkan.cpp
+index 6d05f358..17899a51 100644
+--- a/src/app/FrameDecodeVulkan.cpp
++++ b/src/app/FrameDecodeVulkan.cpp
+@@ -149,7 +149,8 @@ bool measure_motion_vulkan(const FrameExtractJob& o, const FrameExtractSinks& si
+ // summed over the tracks.
+ bool decode_lockstep_vulkan(const FrameExtractJob& o, const FrameExtractSinks& sinks,
+                             const std::vector<int>& tracks, bool convert,
+-                            const std::vector<int64_t>& plan, FrameExtractStats& t,
++                            const std::vector<int64_t>& plan,
++                            const std::vector<IndexSpan>& spans, FrameExtractStats& t,
+                             std::string& error, const InstantSink& on_frame) {
+     const size_t n = tracks.size();
+     video::ConvertOpts conv;
+@@ -170,17 +171,42 @@ bool decode_lockstep_vulkan(const FrameExtractJob& o, const FrameExtractSinks& s
+     std::deque<Buffered> window;
+     const int keep = o.keep;
+     SelectClock clock{o.keep, o.skip, plan, 0};
++    if (!spans.empty()) clock.limit(spans);
+     int written = 0;
+     bool measured_pending = false;
+ 
++    // Read past a seek and not yet taken: see seek_to.
++    std::vector<video::FrameHandle> pending(n);
+     auto release = [&](Buffered& b) {
+         for (size_t k = 0; k < n; k++) pipe[k]->release(b.h[k]);
+     };
+     auto drain = [&]() {
+         for (auto& b : window) release(b);
+         window.clear();
++        for (size_t k = 0; k < n; k++) pipe[k]->release(pending[k]);
+     };
+ 
++    // Each track to the keyframe at or before `lo`, then forward to `lo`, so
++    // the tracks start in step whichever keyframe each landed on.
++    auto seek_to = [&](int64_t lo) {
++        for (size_t k = 0; k < n; k++) {
++            int64_t landed = 0;
++            std::string ignored;   // a demuxer that cannot seek decodes on
++            pipe[k]->seek(lo, landed, ignored);
++            if (pending[k].valid()) pipe[k]->release(pending[k]);
++            while (pipe[k]->next(pending[k], error) && pending[k].index < lo)
++                pipe[k]->release(pending[k]);
++        }
++    };
++    auto take = [&](size_t k, video::FrameHandle& h) {
++        if (!pending[k].valid()) return pipe[k]->next(h, error);
++        h = pending[k];
++        pending[k] = {};
++        return true;
++    };
++    size_t span = 0;
++    if (!clock.decode.empty() && clock.decode[0].first > 0) seek_to(clock.decode[0].first);
++
+     auto flush_window = [&](bool write) {
+         if (window.empty()) return;
+         if (write) {
+@@ -205,6 +231,10 @@ bool decode_lockstep_vulkan(const FrameExtractJob& o, const FrameExtractSinks& s
+                 }
+             }
+             const Buffered& chosen = window[best];
++            if (!clock.writes(chosen.index)) {
++                drain();
++                return;
++            }
+ 
+             double t0 = nn::now_ms();
+             std::vector<nn::Image> imgs(n);
+@@ -234,7 +264,7 @@ bool decode_lockstep_vulkan(const FrameExtractJob& o, const FrameExtractSinks& s
+         b.h.resize(n);
+         const double t0 = nn::now_ms();
+         bool got = true;
+-        for (size_t k = 0; k < n && got; k++) got = pipe[k]->next(b.h[k], error);
++        for (size_t k = 0; k < n && got; k++) got = take(k, b.h[k]);
+         t.decode += nn::now_ms() - t0;
+         if (!got) {
+             // One track ending first leaves the others' pictures held; release
+@@ -247,6 +277,13 @@ bool decode_lockstep_vulkan(const FrameExtractJob& o, const FrameExtractSinks& s
+         ++t.decoded;
+ 
+         b.index = b.h[0].index;
++        if (!clock.decode.empty() && b.index > clock.decode[span].second) {
++            release(b);
++            flush_window(false);
++            if (++span == clock.decode.size()) break;
++            seek_to(clock.decode[span].first);
++            continue;
++        }
+         if (!clock.candidate(b.index)) {
+             release(b);
+             continue;
+@@ -285,6 +322,12 @@ int video_track_count(const std::string& path, std::string& error) {
+     return (int)demux->tracks().size();
+ }
+ 
++double video_track_fps(const std::string& path, std::string& error) {
++    auto demux = video::open_demuxer(path, error);
++    if (!demux || demux->tracks().empty()) return 0.0;
++    return demux->tracks()[0].fps;
++}
++
+ std::vector<std::pair<int, int>> video_track_sizes(const std::string& path,
+                                                    std::string& error) {
+     std::vector<std::pair<int, int>> out;
+diff --git a/src/app/FrameExtract.cpp b/src/app/FrameExtract.cpp
+index 990b08e5..679aba3a 100644
+--- a/src/app/FrameExtract.cpp
++++ b/src/app/FrameExtract.cpp
+@@ -21,8 +21,10 @@
+ #include <atomic>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <functional>
+ #include <filesystem>
++#include <limits>
+ #include <memory>
+ #include <string>
+ #include <thread>
+@@ -39,6 +41,80 @@ void log_line(const FrameExtractSinks& sinks, const std::string& s) {
+     else NN_LOG_ERROR("%s\n", s.c_str());
+ }
+ 
++bool parse_frame_bound(const std::string& text, FrameBound& out) {
++    if (text.empty()) return false;
++    char* end = nullptr;
++    if (text[0] == '#') {
++        const long long v = std::strtoll(text.c_str() + 1, &end, 10);
++        if (end == text.c_str() + 1 || *end || v < 0) return false;
++        out = {(double)v, true};
++        return true;
++    }
++    double seconds = 0;
++    const char* p = text.c_str();
++    for (int field = 0; field < 3; field++) {
++        const double v = std::strtod(p, &end);
++        if (end == p || v < 0) return false;
++        seconds = seconds * 60 + v;
++        if (!*end) {
++            out = {seconds, false};
++            return true;
++        }
++        if (*end != ':') return false;
++        p = end + 1;
++    }
++    return false;
++}
++
++bool parse_frame_span(const std::string& text, FrameSpan& out) {
++    const size_t dash = text.find('-');
++    if (dash == std::string::npos) return false;
++    out = {};
++    const std::string a = text.substr(0, dash), b = text.substr(dash + 1);
++    return (a.empty() || parse_frame_bound(a, out.first)) &&
++           (b.empty() || parse_frame_bound(b, out.last));
++}
++
++namespace {
++
++// `ffmpeg -i` prints 23.98 for 24000/1001, which at 3:50 is a frame off.
++double exact_rate(double fps) {
++    const double ntsc = std::round(fps * 1.001);
++    return std::abs(fps - ntsc / 1.001) < 0.006 && std::abs(fps - ntsc) > 0.006
++               ? ntsc * 1000.0 / 1001.0
++               : fps;
++}
++
++// A frame is inside when its time i / fps is; seconds round inwards.
++bool resolve_spans(const std::vector<FrameSpan>& spans, double fps,
++                   std::vector<IndexSpan>& out, std::string& error) {
++    constexpr int64_t kOpen = std::numeric_limits<int64_t>::max();
++    out.clear();
++    for (const FrameSpan& s : spans) {
++        const bool timed = (s.first.value >= 0 && !s.first.frame) ||
++                           (s.last.value >= 0 && !s.last.frame);
++        if (timed && fps <= 0) {
++            error = "a span in seconds needs the video's frame rate, which is unknown";
++            return false;
++        }
++        const double eps = 1e-6;
++        const int64_t a = s.first.value < 0 ? 0
++                          : s.first.frame   ? (int64_t)s.first.value
++                                            : (int64_t)std::ceil(s.first.value * fps - eps);
++        const int64_t b = s.last.value < 0 ? kOpen
++                          : s.last.frame   ? (int64_t)s.last.value
++                                           : (int64_t)std::floor(s.last.value * fps + eps);
++        if (b < a) {
++            error = "a span ends before it starts";
++            return false;
++        }
++        out.push_back({a, b});
++    }
++    return true;
++}
++
++}  // namespace
++
+ // What the plan came out as, for the log and for whatever is drawing it.
+ void report_plan(const FrameExtractSinks& sinks, const std::vector<int64_t>& plan,
+                  int64_t frames, double fps) {
+@@ -414,15 +490,32 @@ bool extract_frames(const FrameExtractJob& job_in, const FrameExtractSinks& sink
+         report_plan(sinks, plan, mi.frames, mi.fps);
+     }
+ 
++    std::vector<IndexSpan> spans;
++    if (!job.spans.empty()) {
++        double fps = dec.facts.fps;
++#ifdef SS_HAVE_VIDEO
++        if (dec.builtin) {
++            std::string probe_error;
++            fps = video_track_fps(job.input, probe_error);
++        }
++#endif
++        if (!resolve_spans(job.spans, exact_rate(fps), spans, error)) return false;
++        for (const IndexSpan& s : spans)
++            log_line(sinks, "span: frames " + std::to_string(s.first) + ".." +
++                                (s.second == std::numeric_limits<int64_t>::max()
++                                     ? std::string("end")
++                                     : std::to_string(s.second)));
++    }
++
+     const Decode decode = [&](const std::vector<int>& tr, bool convert,
+                               const InstantSink& on_frame) {
+ #ifdef SS_HAVE_VIDEO
+         if (dec.builtin)
+-            return decode_lockstep_vulkan(job, sinks, tr, convert, plan, stats, error,
+-                                          on_frame);
++            return decode_lockstep_vulkan(job, sinks, tr, convert, plan, spans, stats,
++                                          error, on_frame);
+ #endif
+-        return decode_lockstep_ffmpeg(job, sinks, dec.facts, tr, convert, plan, stats,
+-                                      error, on_frame);
++        return decode_lockstep_ffmpeg(job, sinks, dec.facts, tr, convert, plan, spans,
++                                      stats, error, on_frame);
+     };
+     if (pano) {
+         stats.tracks = 2;
+diff --git a/src/app/FrameExtract.h b/src/app/FrameExtract.h
+index 0563e3ff..2a580f6f 100644
+--- a/src/app/FrameExtract.h
++++ b/src/app/FrameExtract.h
+@@ -27,6 +27,21 @@ namespace app {
+ // and ffmpeg otherwise.
+ enum class FrameDecoder { Auto, Builtin, Ffmpeg };
+ 
++// One end of a span: seconds from the start of the file, or a source frame
++// index. A negative value leaves that end open.
++struct FrameBound {
++    double value = -1;
++    bool   frame = false;
++};
++struct FrameSpan {
++    FrameBound first, last;
++};
++
++// "100", "1:40", "1:02:03.5" (seconds) or "#2398" (a frame). False on junk.
++bool parse_frame_bound(const std::string& text, FrameBound& out);
++// "1:40-2:50"; either side may be empty for an open end.
++bool parse_frame_span(const std::string& text, FrameSpan& out);
++
+ // What every frame goes through is the base class, so a preview can be handed
+ // it whole (app/FrameLook.h); this adds which frames are kept and where.
+ struct FrameExtractJob : FrameLook {
+@@ -62,6 +77,10 @@ struct FrameExtractJob : FrameLook {
+     // videos on one rate share a budget, and that plan cannot be made from one
+     // of them. Empty lets the run measure and plan its own.
+     std::vector<int64_t> plan;
++    // Only frames inside one of these (both ends inclusive) are written, and
++    // each is the frame a whole-file run would write: a window straddling an
++    // end is decoded whole and dropped if its pick falls outside. Empty = all.
++    std::vector<FrameSpan> spans;
+ 
+     // Masking. Empty model = no masks.
+     sam::MaskOptions mask;
+@@ -136,6 +155,9 @@ std::string video_decode_availability();
+ // demuxer alone, no decode session.
+ int video_track_count(const std::string& path, std::string& error);
+ 
++// The first track's frame rate from the container, or 0.
++double video_track_fps(const std::string& path, std::string& error);
++
+ // Each of those tracks' pixel size, in the same order.
+ std::vector<std::pair<int, int>> video_track_sizes(const std::string& path,
+                                                    std::string& error);
+diff --git a/src/app/Main.cpp b/src/app/Main.cpp
+index 2644ebe1..76fd78ab 100644
+--- a/src/app/Main.cpp
++++ b/src/app/Main.cpp
+@@ -68,6 +68,7 @@ const std::vector<Tool>& tools() {
+ #endif
+ #ifdef SS_TOOL_TRAIN
+         {app::kToolTrain, &cmsg::tool_train, spirula_train_main},
++        {app::kToolRender, &cmsg::tool_render, spirula_render_main},
+ #endif
+ #ifdef SS_TOOL_SAM
+         {app::kToolSam, &cmsg::tool_sam, spirula_sam_main},
+@@ -210,7 +211,8 @@ int main(int argc, char** argv) {
+             return 0;
+         }
+         if (a == "--version" || a == "-v") {
+-            std::printf("%s\n", SS_VERSION);
++            // Fork: what the batch tool may rely on.
++            std::printf("%s\ncli contract 1 features: contrib bake-normals bake-normals-split bake-normals-vdn\n", SS_VERSION);
+             return 0;
+         }
+     }
+diff --git a/src/app/Tools.h b/src/app/Tools.h
+index 5bfdf5b3..e4e47a2f 100644
+--- a/src/app/Tools.h
++++ b/src/app/Tools.h
+@@ -51,6 +51,7 @@ inline std::string help_text(const char* text, const char* written_as) {
+ // executables of earlier releases keep working).
+ constexpr const char* kToolTrain = "train";
+ constexpr const char* kToolMesh  = "mesh";
++constexpr const char* kToolRender = "render";
+ constexpr const char* kToolSfm   = "sfm";
+ constexpr const char* kToolSam   = "sam";
+ constexpr const char* kToolGeometry = "geometry";
+@@ -64,6 +65,7 @@ constexpr const char* kToolPartition = "partition";
+ 
+ #ifdef SS_TOOL_TRAIN
+ int spirula_train_main(int argc, char** argv);
++int spirula_render_main(int argc, char** argv);
+ #endif
+ #ifdef SS_TOOL_MESH
+ int spirula_mesh_main(int argc, char** argv);
+diff --git a/src/app/TrainerCore.cpp b/src/app/TrainerCore.cpp
+index 9165d3b9..c087d8d5 100644
+--- a/src/app/TrainerCore.cpp
++++ b/src/app/TrainerCore.cpp
+@@ -28,6 +28,7 @@
+ #include <ftw.h>
+ #endif
+ 
++#include "external/stb_image.h"
+ #include "external/stb_image_write.h"
+ 
+ #include <algorithm>
+@@ -91,6 +92,60 @@ Mat3f invert3x3(const Mat3f& m) { return colorspace::invert3x3(m); }
+ // writes it literally when a preset gave the field a value.
+ static bool unset(const std::string& v) { return v.empty() || v == "none"; }
+ 
++// ===========================================================================
++// Sky panorama (background_mode = pano)
++// ===========================================================================
++
++struct SkyPano {
++    int w = 0, h = 0;
++    std::vector<uint32_t> rgba;
++    float basis[9];  // forward, right, up
++};
++
++// `<image>.json` holds `up` and `forward` in the dataset's world frame; the
++// trainer only shifts and scales that frame, so directions carry over as is.
++static SkyPano load_sky_pano(const std::string& path) {
++    if (unset(path))
++        throw std::runtime_error("background_mode pano needs --sky-pano");
++    const fs::path side = fs::path(path).replace_extension(".json");
++    const JsonValue j = json_parse_file(side.string());
++    auto vec3 = [&](const char* key) {
++        const JsonValue* v = j.find(key);
++        if (!v || !v->is_array() || v->arr.size() != 3)
++            throw std::runtime_error(side.string() + ": needs \"" + key +
++                                     "\": [x, y, z]");
++        return std::array<double, 3>{v->arr[0].as_double(),
++                                     v->arr[1].as_double(),
++                                     v->arr[2].as_double()};
++    };
++    auto unit = [](std::array<double, 3> a) {
++        const double n = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
++        if (n < 1e-9) throw std::runtime_error("sky panorama: zero axis");
++        return std::array<double, 3>{a[0] / n, a[1] / n, a[2] / n};
++    };
++    const auto up = unit(vec3("up"));
++    auto f = vec3("forward");
++    const double d = f[0] * up[0] + f[1] * up[1] + f[2] * up[2];
++    const auto fwd = unit({f[0] - d * up[0], f[1] - d * up[1], f[2] - d * up[2]});
++    const std::array<double, 3> right = {up[1] * fwd[2] - up[2] * fwd[1],
++                                         up[2] * fwd[0] - up[0] * fwd[2],
++                                         up[0] * fwd[1] - up[1] * fwd[0]};
++
++    SkyPano p;
++    for (int i = 0; i < 3; i++) {
++        p.basis[i] = (float)fwd[i];
++        p.basis[3 + i] = (float)right[i];
++        p.basis[6 + i] = (float)up[i];
++    }
++    int ch = 0;
++    stbi_uc* img = stbi_load(path.c_str(), &p.w, &p.h, &ch, 4);
++    if (!img) throw std::runtime_error("cannot read sky panorama " + path);
++    p.rgba.resize((size_t)p.w * p.h);
++    std::memcpy(p.rgba.data(), img, p.rgba.size() * 4);
++    stbi_image_free(img);
++    return p;
++}
++
+ // "Rec.709" is the config saying "sRGB, and do not take the file's word for
+ // it"; resolved it is the identity, same as unset.
+ static std::string resolved_gamut(const std::string& name) {
+@@ -804,6 +859,7 @@ void TrainerSession::setup_region() {
+ void TrainerSession::check_config() {
+     if (std::string what = train_config_unsupported(cfg); !what.empty())
+         throw std::runtime_error(what);
++    if (!unset(cfg.sky_pano)) cfg.background_mode = "pano";
+     if (!cfg.init_ply.empty() && !cfg.resume.empty())
+         log(lmsg::warn_init_ply_ignored.get());
+     else if (!cfg.init_ply.empty())
+@@ -1199,6 +1255,19 @@ void TrainerSession::setup_engine() {
+         engine_init_background_sh(cfg.background_sh_degree,
+                                   (int)color.splat_transfer,
+                                   color.splat_linear);
++    else if (cfg.background_mode == "pano") {
++        const SkyPano pano = load_sky_pano(cfg.sky_pano);
++        engine_init_background_pano(pano.rgba.data(), pano.w, pano.h,
++                                    pano.basis, (int)color.splat_transfer,
++                                    color.splat_linear);
++        char line[256];
++        std::snprintf(line, sizeof line,
++                      "Sky panorama %dx%d, up (%.3f, %.3f, %.3f), forward "
++                      "(%.3f, %.3f, %.3f)", pano.w, pano.h, pano.basis[6],
++                      pano.basis[7], pano.basis[8], pano.basis[0],
++                      pano.basis[1], pano.basis[2]);
++        log(line);
++    }
+ 
+     // Output transfer / wide-gamut color space.
+     const bool splat_cs_on = color.splat_on();
+@@ -1262,6 +1331,36 @@ void TrainerSession::setup_engine() {
+     dm.deficit_sampling  = cfg.view_sampling == "deficit";
+     dm.deficit_power     = cfg.view_deficit_power;
+     dm.deficit_max_ratio = cfg.view_deficit_max_ratio;
++    int sky_found = 0;
++    if (cfg.background_mode == "pano" && !unset(cfg.sky_mask_dir)) {
++        auto under_data = [&](const std::string& d) {
++            return fs::path(d).is_absolute() ? fs::path(d) : fs::path(cfg.data) / d;
++        };
++        const fs::path sky_dir = under_data(cfg.sky_mask_dir);
++        const std::string img_root = under_data(cfg.image_dir).string();
++        std::vector<std::string> sky((size_t)N);
++        if (fs::is_directory(sky_dir))
++            for (int64_t i = 0; i < N; i++) {
++                const std::string rel =
++                    dsparse::relative_under(ds.image_filenames[(size_t)i], img_root);
++                sky[(size_t)i] = dsparse::find_aux_file(sky_dir.string(), rel, "sky");
++                sky_found += !sky[(size_t)i].empty();
++            }
++        if (sky_found > 0) {
++            // Sky codes ride in the mask bytes, so a run with sky needs masks.
++            dm.load_masks = true;
++            dm.sky_mask_files = std::move(sky);
++            dm.sky_erode = cfg.sky_erode;
++            dm.sky_band = cfg.sky_band;
++        }
++        char line[256];
++        std::snprintf(line, sizeof line, "Sky masks: %d of %lld images in %s (erode %d, band %d)",
++                      sky_found, (long long)N, sky_dir.string().c_str(), cfg.sky_erode,
++                      cfg.sky_band);
++        log(line);
++    }
++    engine_set_mask_has_sky(sky_found > 0);
++    engine_set_sky_alpha_weight(sky_found > 0 ? cfg.sky_alpha_weight : 0.0f);
+     engine_setup_data_manager(
+         dm, ds.camera_models, ds.camera_distortions,
+         ds.image_filenames,
+diff --git a/src/app/cli/Render.cpp b/src/app/cli/Render.cpp
+new file mode 100644
+index 00000000..e1d297d9
+--- /dev/null
++++ b/src/app/cli/Render.cpp
+@@ -0,0 +1,525 @@
++// Render.cpp -- `spirula render`, see Render.h.
++//
++// One image at a time through engine_preview_forward, the path the GUI's
++// compare view takes: the training DataManager decodes the image (and warps
++// fisheye / equirect faces) exactly as a training step would, so a render here
++// is the render the trainer scores.
++
++#include "app/cli/Render.h"
++
++#include "app/TrainerCore.h"
++#include "checkpoint/SplatPly.h"
++#include "engine/Engine.h"
++#include "external/stb_image.h"
++#include "external/stb_image_write.h"
++
++#include <algorithm>
++#include <cmath>
++#include <condition_variable>
++#include <deque>
++#include <mutex>
++#include <thread>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace fs = std::filesystem;
++
++namespace spirula {
++
++namespace {
++
++std::string json_escape(const std::string& s) {
++    std::string o;
++    for (char c : s) {
++        if (c == '"' || c == '\\') { o += '\\'; o += c; }
++        else if ((unsigned char)c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); o += b; }
++        else o += c;
++    }
++    return o;
++}
++
++std::string slash(std::string s) {
++    std::replace(s.begin(), s.end(), '\\', '/');
++    return s;
++}
++
++// The image's path under the image folder, '/'-separated, without extension.
++std::string image_key(const std::string& file, const fs::path& root) {
++    std::error_code ec;
++    fs::path rel = fs::relative(fs::path(file), root, ec);
++    if (ec || rel.empty() || rel.native().rfind(fs::path("..").native(), 0) == 0)
++        rel = fs::path(file).filename();
++    return slash(rel.string());
++}
++
++std::string stem_of(const std::string& key) {
++    const size_t dot = key.find_last_of('.');
++    const size_t sl = key.find_last_of('/');
++    return (dot == std::string::npos || (sl != std::string::npos && dot < sl)) ? key : key.substr(0, dot);
++}
++
++// Read through an fs::path stream: stbi_load's fopen misses non-ASCII paths.
++std::vector<uint8_t> load_png(const fs::path& path, int comp, int& w, int& h) {
++    std::ifstream f(path, std::ios::binary);
++    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++    int c = 0;
++    unsigned char* px = bytes.empty() ? nullptr
++        : stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &c, comp);
++    if (!px) return {};
++    std::vector<uint8_t> out(px, px + (size_t)w * h * comp);
++    stbi_image_free(px);
++    return out;
++}
++
++bool image_size(const fs::path& path, int& w, int& h) {
++    std::ifstream f(path, std::ios::binary);
++    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++    int c = 0;
++    return !bytes.empty() && stbi_info_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &c);
++}
++
++std::vector<uint8_t> to_bytes(const float* px, size_t n) {
++    std::vector<uint8_t> b(n);
++    for (size_t i = 0; i < n; i++)
++        b[i] = (uint8_t)std::lround(std::min(std::max(px[i], 0.0f), 1.0f) * 255.0f);
++    return b;
++}
++
++// PNG encoding is most of a render's wall time at 2K (three files per image),
++// so it runs on a small pool while the GPU renders the next image.
++class PngWriter {
++public:
++    explicit PngWriter(int n) {
++        for (int i = 0; i < n; i++) _threads.emplace_back([this] { work(); });
++    }
++    ~PngWriter() { finish(); }
++
++    void add(fs::path path, std::vector<uint8_t> px, int W, int H, int C) {
++        std::unique_lock<std::mutex> lk(_mu);
++        _space.wait(lk, [&] { return _jobs.size() < 12; });
++        _jobs.push_back({std::move(path), std::move(px), W, H, C});
++        _ready.notify_one();
++    }
++
++    void flush() {
++        std::unique_lock<std::mutex> lk(_mu);
++        _idle.wait(lk, [&] { return _jobs.empty() && _busy == 0; });
++        if (!_error.empty()) throw std::runtime_error(_error);
++    }
++
++    void finish() {
++        {
++            std::lock_guard<std::mutex> lk(_mu);
++            _done = true;
++        }
++        _ready.notify_all();
++        for (auto& t : _threads) if (t.joinable()) t.join();
++        _threads.clear();
++        if (!_error.empty()) throw std::runtime_error(_error);
++    }
++
++private:
++    struct Job { fs::path path; std::vector<uint8_t> px; int W, H, C; };
++
++    void work() {
++        for (;;) {
++            Job j;
++            {
++                std::unique_lock<std::mutex> lk(_mu);
++                _ready.wait(lk, [&] { return _done || !_jobs.empty(); });
++                if (_jobs.empty()) return;
++                j = std::move(_jobs.front());
++                _jobs.pop_front();
++                _busy++;
++            }
++            _space.notify_one();
++            std::error_code ec;
++            fs::create_directories(j.path.parent_path(), ec);
++            const bool ok = stbi_write_png(j.path.string().c_str(), j.W, j.H, j.C, j.px.data(), j.W * j.C);
++            {
++                std::lock_guard<std::mutex> lk(_mu);
++                if (!ok) _error = "cannot write " + j.path.string();
++                _busy--;
++            }
++            _idle.notify_all();
++        }
++    }
++
++    std::mutex _mu;
++    std::condition_variable _ready, _space, _idle;
++    int _busy = 0;
++    std::deque<Job> _jobs;
++    std::vector<std::thread> _threads;
++    std::string _error;
++    bool _done = false;
++};
++
++struct Renderer {
++    TrainerSession& s;
++    RenderOptions opt;
++    PngWriter& png;
++    fs::path root;                  // the image folder
++    std::vector<std::string> keys;  // per dataset index
++    LossConfig loss;
++    std::vector<float> rgb, Ts, gt;
++    std::vector<float> contrib;  // --contrib: per splat, max alpha * T over every view so far
++    bool bake = false;           // --bake-normals: the engine sums on the device
++    bool split = false;          // faces read the normal the engine warped (has_normal)
++    std::vector<float> nmap, gt_n;
++    std::vector<uint8_t> gt_a;
++
++    Renderer(TrainerSession& session, const RenderOptions& o, PngWriter& w) : s(session), opt(o), png(w) {
++        root = fs::path(s.cfg.data) / s.cfg.image_dir;
++        for (const auto& f : s.ds.image_filenames) keys.push_back(image_key(f, root));
++        loss = build_step_config(s.cfg, s.st, std::max(s.cfg.num_iterations, 1)).loss;
++        if (!opt.contrib.empty()) contrib.assign((size_t)engine_get_cur_num_splats(), 0.0f);
++        if (!opt.bake_normals.empty()) {
++            split = s.post.any_warp;
++            if (s.post.direct_equirect || (!split && s.post.n_post != (int64_t)keys.size()))
++                throw std::runtime_error("--bake-normals: unsplit equirect cameras are not supported");
++            if (split && !s.has_normal)
++                throw std::runtime_error("--bake-normals: no normal maps for the split cameras");
++            bake = true;
++            engine_bake_normals_begin(opt.bake_vdn);
++        }
++    }
++
++    // nmap [H, W, 4] = (facing, world normal) for image `index`, the normal map
++    // and mask nearest-sampled to the render size. Normal maps are OpenCV camera
++    // axes, RGB = (n + 1) * 127.5; |n| < 0.5 is empty, mask <= 127 is cut.
++    void normal_map(int index, int64_t H, int64_t W) {
++        const fs::path file = fs::path(s.cfg.data) / opt.normal_dir / (stem_of(keys[(size_t)index]) + ".png");
++        int nw = 0, nh = 0, mw = 0, mh = 0;
++        const std::vector<uint8_t> n8 = load_png(file, 3, nw, nh);
++        if (n8.empty()) throw std::runtime_error("cannot read normal map " + file.string());
++        std::vector<uint8_t> m8;
++        if (index < (int)s.ds.mask_filenames.size() && !s.ds.mask_filenames[(size_t)index].empty()) {
++            m8 = load_png(fs::path(s.ds.mask_filenames[(size_t)index]), 1, mw, mh);
++            if (m8.empty()) throw std::runtime_error("cannot read mask " + s.ds.mask_filenames[(size_t)index]);
++        }
++        const float* vm = s.post.viewmats.data() + (size_t)index * 16;  // w2c, OpenCV axes, row-major
++        const float* K = s.post.intrins.data() + (size_t)index * 4;
++        const float sx = (float)W / (float)s.post.post_widths[(size_t)index];
++        const float sy = (float)H / (float)s.post.post_heights[(size_t)index];
++        const float fx = K[0] * sx, fy = K[1] * sy, cx = K[2] * sx, cy = K[3] * sy;
++        nmap.assign((size_t)(H * W * 4), 0.0f);
++        for (int64_t y = 0; y < H; y++) {
++            const int ny = std::min(nh - 1, (int)((y + 0.5) * nh / H));
++            const int my = m8.empty() ? 0 : std::min(mh - 1, (int)((y + 0.5) * mh / H));
++            for (int64_t x = 0; x < W; x++) {
++                const int nx = std::min(nw - 1, (int)((x + 0.5) * nw / W));
++                if (!m8.empty() && m8[(size_t)my * mw + std::min(mw - 1, (int)((x + 0.5) * mw / W))] <= 127)
++                    continue;
++                const uint8_t* p = &n8[((size_t)ny * nw + nx) * 3];
++                float n[3] = {p[0] / 127.5f - 1.0f, p[1] / 127.5f - 1.0f, p[2] / 127.5f - 1.0f};
++                put(&nmap[(size_t)(y * W + x) * 4], n, vm, fx, fy, cx, cy, x, y);
++            }
++        }
++    }
++
++    // (facing, world normal) from camera normal n; leaves o zero when n is
++    // empty (|n| < 0.5) or faces away.
++    static void put(float* o, float* n, const float* vm, float fx, float fy, float cx, float cy,
++                    int64_t x, int64_t y) {
++        const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
++        if (len < 0.5f) return;
++        for (int c = 0; c < 3; c++) n[c] /= len;
++        float d[3] = {((float)x + 0.5f - cx) / fx, ((float)y + 0.5f - cy) / fy, 1.0f};
++        const float facing = -(n[0] * d[0] + n[1] * d[1] + n[2] * d[2])
++                             / std::sqrt(d[0] * d[0] + d[1] * d[1] + 1.0f);
++        if (facing <= 0.0f) return;
++        o[0] = facing;
++        for (int r = 0; r < 3; r++)  // R_c2w = R_w2c^T
++            o[1 + r] = vm[r] * n[0] + vm[4 + r] * n[1] + vm[8 + r] * n[2];
++    }
++
++    // nmap [B, H, W, 4] for faces k0.. of split image `index`, from the GT the
++    // forward installed: per-face camera normals and the warped (FOV, sky) mask.
++    void split_normal_map(int index, int k0, int64_t B, int64_t H, int64_t W) {
++        const auto ns = engine_get_gt_normal_shape();
++        const int64_t nh = std::get<1>(ns), nw = std::get<2>(ns);
++        if (std::get<0>(ns) != B || nh <= 0 || nw <= 0)
++            throw std::runtime_error("--bake-normals: no warped normal for " + keys[(size_t)index]);
++        gt_n.resize((size_t)(B * nh * nw * 3));
++        engine_copy_gt_normal_to_host(TorchTensorView{(uint64_t)(uintptr_t)gt_n.data(), 4, {B, nh, nw, 3}});
++        const auto as = engine_get_gt_alpha_shape();
++        const int64_t ah = std::get<1>(as), aw = std::get<2>(as);
++        const bool masked = std::get<0>(as) == B && ah > 0 && aw > 0;
++        if (masked) {
++            gt_a.resize((size_t)(B * ah * aw));
++            engine_copy_gt_alpha_to_host(TorchTensorView{(uint64_t)(uintptr_t)gt_a.data(), 1, {B, ah, aw, 1}});
++        }
++        nmap.assign((size_t)(B * H * W * 4), 0.0f);
++        for (int64_t v = 0; v < B; v++) {
++            const size_t j = (size_t)s.post.post_offsets[(size_t)index] + (size_t)(k0 + v);
++            const float* vm = s.post.viewmats.data() + j * 16;
++            const float* K = s.post.intrins.data() + j * 4;
++            const float sx = (float)W / (float)s.post.post_widths[j];
++            const float sy = (float)H / (float)s.post.post_heights[j];
++            const float fx = K[0] * sx, fy = K[1] * sy, cx = K[2] * sx, cy = K[3] * sy;
++            for (int64_t y = 0; y < H; y++) {
++                const int64_t ny = std::min(nh - 1, (int64_t)((y + 0.5) * nh / H));
++                const int64_t my = masked ? std::min(ah - 1, (int64_t)((y + 0.5) * ah / H)) : 0;
++                for (int64_t x = 0; x < W; x++) {
++                    if (masked && !gt_a[(size_t)((v * ah + my) * aw + std::min(aw - 1, (int64_t)((x + 0.5) * aw / W)))])
++                        continue;
++                    const int64_t nx = std::min(nw - 1, (int64_t)((x + 0.5) * nw / W));
++                    float* g = &gt_n[(size_t)(((v * nh + ny) * nw + nx) * 3)];
++                    float n[3] = {g[0], g[1], g[2]};
++                    if (n[0] + n[1] + n[2] <= -2.366f) continue;  // the warp's "no normal" (-1, -1, -1)
++                    put(&nmap[(size_t)(((v * H + y) * W + x) * 4)], n, vm, fx, fy, cx, cy, x, y);
++                }
++            }
++        }
++    }
++
++    int find(const std::string& what) const {
++        bool digits = !what.empty() && std::all_of(what.begin(), what.end(), ::isdigit);
++        if (digits) {
++            int i = std::stoi(what);
++            if (i >= 0 && i < (int)keys.size()) return i;
++        }
++        const std::string w = slash(what);
++        for (size_t i = 0; i < keys.size(); i++)
++            if (keys[i] == w || stem_of(keys[i]) == stem_of(w)) return (int)i;
++        const std::string bare = stem_of(fs::path(w).filename().string());
++        for (size_t i = 0; i < keys.size(); i++)
++            if (stem_of(fs::path(keys[i]).filename().string()) == bare) return (int)i;
++        return -1;
++    }
++
++    std::vector<int> select(const std::string& spec) const {
++        std::vector<int> out;
++        if (spec.empty() || spec == "all") {
++            for (int i = 0; i < (int)keys.size(); i++) out.push_back(i);
++            return out;
++        }
++        if (spec.rfind("every:", 0) == 0) {
++            const int n = std::max(1, std::stoi(spec.substr(6)));
++            for (int i = 0; i < (int)keys.size(); i += n) out.push_back(i);
++            return out;
++        }
++        std::vector<std::string> names;
++        if (spec[0] == '@') {
++            std::ifstream f(spec.substr(1));
++            if (!f) throw std::runtime_error("cannot read " + spec.substr(1));
++            for (std::string line; std::getline(f, line);) {
++                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
++                if (!line.empty()) names.push_back(line);
++            }
++        } else {
++            std::stringstream ss(spec);
++            for (std::string t; std::getline(ss, t, ',');) if (!t.empty()) names.push_back(t);
++        }
++        for (const auto& n : names) {
++            const int i = find(n);
++            if (i < 0) throw std::runtime_error("no image '" + n + "' in the dataset");
++            out.push_back(i);
++        }
++        return out;
++    }
++
++    // Renders every face of image `index`; returns one JSON object per face.
++    std::vector<std::string> render(int index) {
++        std::vector<std::string> out;
++        int npass = 1;
++        int face = 0;
++        std::vector<std::string> pending;
++        for (int pi = 0; pi < npass; pi++) {
++            int64_t B, H, W, C;
++            {
++                std::lock_guard<std::mutex> lk(s.engine_mutex);
++                const int views = engine_preview_forward(index, s.cfg.primitive, s.cfg.sh_degree,
++                                                         s.cfg.packed || s.cfg.use_bvh, false, loss, pi, &npass);
++                auto shape = engine_get_render_rgb_shape();
++                B = std::get<0>(shape); H = std::get<1>(shape); W = std::get<2>(shape); C = std::get<3>(shape);
++                if (views <= 0 || B <= 0 || H <= 0 || W <= 0)
++                    throw std::runtime_error("no image rendered for " + keys[(size_t)index]);
++                if (!contrib.empty()) {
++                    engine_contribution_max(contrib.data(), (int64_t)contrib.size());
++                    face += (int)B;
++                    continue;
++                }
++                if (bake) {
++                    if (split) {
++                        split_normal_map(index, face, B, H, W);
++                    } else {
++                        if (B != 1 || npass != 1)
++                            throw std::runtime_error("--bake-normals: one view per image expected");
++                        normal_map(index, H, W);
++                    }
++                    // Faces of one image share the center: C = -R^T t.
++                    const size_t j = split ? (size_t)s.post.post_offsets[(size_t)index] + (size_t)face : (size_t)index;
++                    const float* vm = s.post.viewmats.data() + j * 16;
++                    float center[3];
++                    for (int c = 0; c < 3; c++)
++                        center[c] = -(vm[c] * vm[3] + vm[4 + c] * vm[7] + vm[8 + c] * vm[11]);
++                    engine_bake_normals_add(nmap.data(), center);
++                    face += (int)B;
++                    continue;
++                }
++                rgb.resize((size_t)(B * H * W * C));
++                Ts.resize((size_t)(B * H * W));
++                engine_copy_render_to_host(
++                    TorchTensorView{(uint64_t)(uintptr_t)rgb.data(), 4, {B, H, W, C}},
++                    TorchTensorView{0, 0, {}},
++                    TorchTensorView{(uint64_t)(uintptr_t)Ts.data(), 4, {B, H, W, 1}},
++                    TorchTensorView{0, 0, {}}, TorchTensorView{0, 0, {}});
++                if (opt.gt) {
++                    gt.resize(rgb.size());
++                    engine_copy_gt_rgb_to_host(TorchTensorView{(uint64_t)(uintptr_t)gt.data(), 4, {B, H, W, C}});
++                }
++            }
++            const bool single = npass == 1 && B == 1;
++            for (int64_t v = 0; v < B; v++, face++) {
++                pending.push_back("");
++                const size_t px = (size_t)(H * W);
++                std::vector<float> alpha(px);
++                for (size_t k = 0; k < px; k++) alpha[k] = 1.0f - Ts[(size_t)v * px + k];
++                const std::string base = stem_of(keys[(size_t)index]);
++                const std::string name = single ? base : base + "_f" + std::to_string(face);
++                const std::string file = (single ? base : name) + ".png";
++                png.add(fs::path(opt.out) / "render" / file, to_bytes(rgb.data() + (size_t)v * px * C, px * C),
++                        (int)W, (int)H, (int)C);
++                png.add(fs::path(opt.out) / "alpha" / file, to_bytes(alpha.data(), px), (int)W, (int)H, 1);
++                if (opt.gt)
++                    png.add(fs::path(opt.out) / "gt" / file, to_bytes(gt.data() + (size_t)v * px * C, px * C),
++                            (int)W, (int)H, (int)C);
++                std::ostringstream j;
++                j << "{\"index\": " << index << ", \"image\": \"" << json_escape(keys[(size_t)index])
++                  << "\", \"face\": " << face << ", \"name\": \"" << json_escape(name)
++                  << "\", \"width\": " << W << ", \"height\": " << H << "}";
++                pending.back() = j.str();
++            }
++        }
++        out = std::move(pending);
++        return out;
++    }
++};
++
++}  // namespace
++
++long long ply_vertex_count(const std::string& path) {
++    std::ifstream f(find_splat_ply(path).first, std::ios::binary);
++    for (std::string line; std::getline(f, line);) {
++        if (line.rfind("element vertex ", 0) == 0) return std::atoll(line.c_str() + 15);
++        if (line.rfind("end_header", 0) == 0) break;
++    }
++    return 0;
++}
++
++float bake_normals_divisor(const TrainerSession& session, const RenderOptions& opt) {
++    const auto& ds = session.ds;
++    for (size_t i = 0; i < ds.image_filenames.size(); i++) {
++        const fs::path image(ds.image_filenames[i]);
++        const fs::path normal = fs::path(session.cfg.data) / opt.normal_dir
++            / (stem_of(image_key(ds.image_filenames[i], fs::path(session.cfg.data) / session.cfg.image_dir)) + ".png");
++        int iw = 0, ih = 0, nw = 0, nh = 0;
++        if (!image_size(normal, nw, nh)) continue;
++        if (!image_size(image, iw, ih))
++            throw std::runtime_error("cannot read " + image.string());
++        // Just under the ratio, so floor() lands on the map's size and not one short.
++        return (float)((double)iw / nw * (1.0 - 1e-6));
++    }
++    throw std::runtime_error("--bake-normals: no normal maps in " + (fs::path(session.cfg.data) / opt.normal_dir).string());
++}
++
++int run_render(TrainerSession& session, const RenderOptions& opt) {
++    if (opt.out.empty() && opt.bake_normals.empty()) throw std::runtime_error("--out is required");
++    if (!opt.out.empty()) fs::create_directories(opt.out);
++    stbi_write_png_compression_level = 2;  // speed over size: these are working files
++    PngWriter png(std::max(2u, std::min(6u, std::thread::hardware_concurrency() / 2)));
++    Renderer r(session, opt, png);
++
++    if (opt.serve) {
++        std::printf("ready %zu\n", r.keys.size());
++        std::fflush(stdout);
++        for (std::string line; std::getline(std::cin, line);) {
++            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
++            std::stringstream ss(line);
++            std::string cmd;
++            ss >> cmd;
++            try {
++                if (cmd == "quit") break;
++                if (cmd == "list") {
++                    std::string j = "[";
++                    for (size_t i = 0; i < r.keys.size(); i++)
++                        j += (i ? ", \"" : "\"") + json_escape(r.keys[i]) + "\"";
++                    std::printf("images %s]\n", j.c_str());
++                } else if (cmd == "render") {
++                    for (std::string what; ss >> what;) {
++                        const int i = r.find(what);
++                        if (i < 0) throw std::runtime_error("no image '" + what + "'");
++                        const auto done = r.render(i);
++                        png.flush();  // "done" means the files are on disk
++                        for (const auto& j : done) std::printf("done %s\n", j.c_str());
++                    }
++                } else if (!cmd.empty()) {
++                    throw std::runtime_error("unknown command '" + cmd + "' (render, list, quit)");
++                }
++            } catch (const std::exception& e) {
++                std::printf("error %s\n", e.what());
++            }
++            std::fflush(stdout);
++        }
++        return 0;
++    }
++
++    const std::vector<int> pick = r.select(opt.images);
++    if (!opt.contrib.empty()) {
++        for (size_t k = 0; k < pick.size(); k++) {
++            r.render(pick[k]);
++            if ((k + 1) % 50 == 0 || k + 1 == pick.size()) {
++                std::printf("weighed %zu / %zu\n", k + 1, pick.size());
++                std::fflush(stdout);
++            }
++        }
++        std::ofstream f(opt.contrib, std::ios::binary);
++        f.write((const char*)r.contrib.data(), (std::streamsize)(r.contrib.size() * sizeof(float)));
++        if (!f) throw std::runtime_error("cannot write " + opt.contrib);
++        std::printf("contrib %zu splats -> %s\n", r.contrib.size(), opt.contrib.c_str());
++        return 0;
++    }
++    if (!opt.bake_normals.empty()) {
++        for (size_t k = 0; k < pick.size(); k++) {
++            r.render(pick[k]);
++            if ((k + 1) % 50 == 0 || k + 1 == pick.size()) {
++                std::printf("weighed %zu / %zu\n", k + 1, pick.size());
++                std::fflush(stdout);
++            }
++        }
++        const size_t lanes = opt.bake_vdn ? 28 : 10;
++        std::vector<float> out((size_t)engine_get_cur_num_splats() * lanes);
++        engine_bake_normals_read(out.data(), (int64_t)(out.size() / lanes));
++        std::ofstream f(fs::path(opt.bake_normals), std::ios::binary);
++        f.write((const char*)out.data(), (std::streamsize)(out.size() * sizeof(float)));
++        if (!f) throw std::runtime_error("cannot write " + opt.bake_normals);
++        std::printf("normals %zu splats -> %s\n", out.size() / lanes, opt.bake_normals.c_str());
++        return 0;
++    }
++    std::ofstream index((fs::path(opt.out) / "renders.json").string());
++    if (!index) throw std::runtime_error("cannot write renders.json");
++    index << "{\n    \"images\": [";
++    bool first = true;
++    for (size_t k = 0; k < pick.size(); k++) {
++        for (const auto& j : r.render(pick[k])) {
++            index << (first ? "\n        " : ",\n        ") << j;
++            first = false;
++        }
++        if ((k + 1) % 20 == 0 || k + 1 == pick.size()) {
++            std::printf("rendered %zu / %zu\n", k + 1, pick.size());
++            std::fflush(stdout);
++        }
++    }
++    png.finish();
++    index << "\n    ]\n}\n";
++    return 0;
++}
++
++}  // namespace spirula
+diff --git a/src/app/cli/Render.h b/src/app/cli/Render.h
+new file mode 100644
+index 00000000..f826fa1a
+--- /dev/null
++++ b/src/app/cli/Render.h
+@@ -0,0 +1,37 @@
++#pragma once
++
++// `spirula render`: a trained model seen from a dataset's cameras, nothing
++// trained. Takes `spirula train`'s flags, so the dataset and its frame are
++// read exactly as training reads them, plus --out, --images, --gt, --serve,
++// --contrib, --bake-normals.
++// Outputs and the --serve protocol: docs/notes/render-cli.md.
++
++#include <string>
++
++namespace spirula {
++
++class TrainerSession;
++
++struct RenderOptions {
++    std::string out;
++    std::string images = "all";
++    bool gt = false;
++    bool serve = false;
++    std::string contrib;  // per-splat max weight file instead of images
++    std::string bake_normals;  // per-splat N x 10 normal sums file instead of images
++    std::string normal_dir = "normals";
++    bool bake_vdn = false;     // N x 28: also the view-direction sums (render-cli.md)
++};
++
++// After session.setup_engine() with num_iterations 0 and eval_mode "all".
++int run_render(TrainerSession& session, const RenderOptions& opt);
++
++// After load_dataset(): the train_resolution_divisor (floor rounding) that
++// renders the photos at their normal maps' size.
++float bake_normals_divisor(const TrainerSession& session, const RenderOptions& opt);
++
++// Number of splats in a PLY's header (0 when unreadable): the engine keeps the
++// cap_max most opaque, so a render sets cap_max to at least this.
++long long ply_vertex_count(const std::string& path);
++
++}  // namespace spirula
+diff --git a/src/app/cli/main.cpp b/src/app/cli/main.cpp
+index 0542c419..81eb8fbc 100644
+--- a/src/app/cli/main.cpp
++++ b/src/app/cli/main.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "app/DeviceIssue.h"
+ #include "app/Tools.h"
++#include "app/cli/Render.h"
+ #include "app/TrainerCore.h"
+ #include "app/webviewer/Viewer.h"
+ #include "checkpoint/Resume.h"
+@@ -442,7 +443,17 @@ void dump_cameras_json(const char* path, const ParsedDataset& ds,
+ // main
+ // ===========================================================================
+ 
++namespace {
++bool g_render = false;  // entered as `spirula render`: same flags, plus Render.h's
++}  // namespace
++
++int spirula_render_main(int argc, char** argv) {
++    g_render = true;
++    return spirula_train_main(argc, argv);
++}
++
+ int spirula_train_main(int argc, char** argv) {
++    RenderOptions render_opt;
+     try {
+         // ---- Preset + flags ------------------------------------------------
+         std::string preset = "3dgs";
+@@ -484,6 +495,21 @@ int spirula_train_main(int argc, char** argv) {
+                 device_set = true;
+                 continue;
+             }
++            if (g_render && (arg == "--out" || arg == "--images" || arg == "--gt" || arg == "--serve"
++                             || arg == "--contrib" || arg == "--bake-normals" || arg == "--normal-dir"
++                             || arg == "--bake-normals-vdn")) {
++                if (i + 1 >= argc) throw std::runtime_error(arg + ": missing value");
++                const std::string v = argv[++i];
++                if (arg == "--out") render_opt.out = v;
++                else if (arg == "--images") render_opt.images = v;
++                else if (arg == "--gt") render_opt.gt = v == "1" || v == "true";
++                else if (arg == "--contrib") render_opt.contrib = v;
++                else if (arg == "--bake-normals") render_opt.bake_normals = v;
++                else if (arg == "--normal-dir") render_opt.normal_dir = v;
++                else if (arg == "--bake-normals-vdn") render_opt.bake_vdn = v == "1" || v == "true";
++                else render_opt.serve = v == "1" || v == "true";
++                continue;
++            }
+             // --key=value form: re-parse via a 2-token mini-argv. Tuple
+             // fields need N separate tokens, so = only supports arity 1.
+             std::string key = arg;
+@@ -527,6 +553,21 @@ int spirula_train_main(int argc, char** argv) {
+         select_and_print_devices(device_flag, device_set);
+ 
+         // ---- Session -------------------------------------------------------
++        if (g_render) {
++            // Nothing trains: every image is a camera to render, the viewer
++            // stays off, and every splat of the PLY is kept.
++            if (cfg.init_ply.empty()) throw std::runtime_error("--init-ply (the model to render) is required");
++            if (render_opt.out.empty() && render_opt.bake_normals.empty())
++                throw std::runtime_error("--out is required");
++#ifndef SS_BACKEND_VULKAN
++            if (!render_opt.bake_normals.empty())
++                throw std::runtime_error("--bake-normals needs the Vulkan backend");
++#endif
++            cfg.num_iterations = 0;
++            cfg.eval_mode = "all";
++            cfg.disable_viewer = true;
++            cfg.cap_max = std::max<int>(cfg.cap_max, (int)ply_vertex_count(cfg.init_ply));
++        }
+         TrainerSession session;
+         session.cfg = cfg;
+         session.preset = preset;
+@@ -543,13 +584,34 @@ int spirula_train_main(int argc, char** argv) {
+             return 0;
+         }
+ 
++        if (g_render) {
++            if (!render_opt.bake_normals.empty()) {
++                session.cfg.train_resolution_divisor = bake_normals_divisor(session, render_opt);
++                session.cfg.downscale_rounding_mode = "floor";
++                session.cfg.normal_dir = render_opt.normal_dir;
++                session.load_dataset();
++                // Faces take the normal the engine warps into them, as training does.
++                if (session.post.any_warp) {
++                    session.cfg.load_normals = true;
++                    session.has_normal = !session.ds.normal_filenames.empty();
++                }
++            }
++            session.out_dir_override = render_opt.out;
++            if (render_opt.out.empty()) {
++                // Not the train command's own output dir: its config.json is the run's record.
++                session.out_dir_override = fs::absolute(fs::path(render_opt.bake_normals)).parent_path().string();
++                session.write_config_json = false;
++            }
++            session.setup_engine();
++            return run_render(session, render_opt);
++        }
+         session.setup_engine();
+ 
+         // ---- Web viewer ------------------------------------------------------
+         ViewerServer viewer;
+         bool viewer_on = !cfg.disable_viewer;
+         if (viewer_on) {
+-            viewer.start("0.0.0.0", cfg.viewer_port,
++            viewer.start("127.0.0.1", cfg.viewer_port,
+                          session.make_viewer_config(), session.make_viewer_hooks(),
+                          session.post);
+             std::printf("%s\n", format(cmsg::viewer_at,
+diff --git a/src/app/cli/sam_extract.cpp b/src/app/cli/sam_extract.cpp
+index 2a0d1f91..d08e7624 100644
+--- a/src/app/cli/sam_extract.cpp
++++ b/src/app/cli/sam_extract.cpp
+@@ -70,6 +70,9 @@ void usage() {
+     help_row("-s, --skip <n>", H::xh_skip);
+     help_row("-k, --keep <n>", H::xh_keep);
+     help_row("-n, --max-frames <n>", H::xh_max_frames);
++    help_row("    --start <t>", H::xh_start);
++    help_row("    --end <t>", H::xh_end);
++    help_row("    --range <t-t>", H::xh_range);
+     help_row("-q, --quality <0..100>", H::xh_quality);
+     help_row("-r, --rotate <deg>", H::xh_rotate);
+     help_row("    --no-autorotate", H::xh_no_autorotate);
+@@ -123,6 +126,8 @@ struct Options {
+     bool   adaptive = false;
+     float  adaptive_range = 4.0f;
+     int    threads = 0;
++    app::FrameSpan span;                 // --start / --end
++    std::vector<app::FrameSpan> ranges;  // --range, each one more span
+     app::FrameDecoder decoder = app::FrameDecoder::Auto;
+     std::string ffmpeg = "ffmpeg";
+ 
+@@ -168,6 +173,21 @@ bool parse_args(int argc, char** argv, Options& o) {
+         else if (a == "--adaptive-range")
+             o.adaptive_range = std::strtof(next("--adaptive-range"), nullptr);
+         else if (a == "--threads") o.threads = std::atoi(next("--threads"));
++        else if (a == "--start" || a == "--end" || a == "--range") {
++            const std::string v = next(a.c_str());
++            app::FrameSpan r;
++            const bool ok = a == "--range" ? app::parse_frame_span(v, r)
++                            : a == "--start" ? app::parse_frame_bound(v, o.span.first)
++                                             : app::parse_frame_bound(v, o.span.last);
++            if (!ok) {
++                std::fprintf(stderr, "%s\n",
++                             spirula::i18n::format(
++                                 spirula::i18n::msg::cli::sam_unexpected_argument,
++                                 {a + " " + v}).c_str());
++                return false;
++            }
++            if (a == "--range") o.ranges.push_back(r);
++        }
+         else if (a == "--decoder") {
+             const std::string d = next("--decoder");
+             if (d == "auto") o.decoder = app::FrameDecoder::Auto;
+@@ -284,6 +304,8 @@ int sam_cli_extract(int argc, char** argv) {
+     job.adaptive = o.adaptive;
+     job.adaptive_range = o.adaptive_range;
+     job.threads = o.threads;
++    job.spans = o.ranges;
++    if (o.span.first.value >= 0 || o.span.last.value >= 0) job.spans.push_back(o.span);
+     job.decoder = o.decoder;
+     job.ffmpeg_exe = o.ffmpeg;
+     job.write_overlay = o.overlay;
+diff --git a/src/app/gui/TrainRunner.cpp b/src/app/gui/TrainRunner.cpp
+index fdd94f5b..0f5951d0 100644
+--- a/src/app/gui/TrainRunner.cpp
++++ b/src/app/gui/TrainRunner.cpp
+@@ -156,7 +156,7 @@ void TrainRunner::start_training(const TrainConfig& cfg, const std::string& pres
+             // Optional web viewer alongside the native viewport.
+             if (!s->cfg.disable_viewer) {
+                 _web_viewer.reset(new ViewerServer());
+-                _web_viewer->start("0.0.0.0", s->cfg.viewer_port,
++                _web_viewer->start("127.0.0.1", s->cfg.viewer_port,
+                                    s->make_viewer_config(),
+                                    s->make_viewer_hooks(), s->post);
+                 push_log(spirula::i18n::format(
+diff --git a/src/backend/tests/warp_parity.cpp b/src/backend/tests/warp_parity.cpp
+index 51999020..0c5d4305 100644
+--- a/src/backend/tests/warp_parity.cpp
++++ b/src/backend/tests/warp_parity.cpp
+@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
+                 uint8_t* out = alloc_out<uint8_t>(n_out);
+                 launch_warp_mask_wide(cam.model, d_tier, d_intr, d_dist, d_src_models, d_src_params,
+                                       upload(m), B, Hin, Win, out, K, Hout,
+-                                      Wout, d_face, d_axes);
++                                      Wout, d_face, d_axes, false);
+                 readback_b(out, n_out);
+             }
+ 
+@@ -482,7 +482,7 @@ int main(int argc, char** argv) {
+             for (auto& v : m) v = v < 180 ? 1 : 0;
+             uint8_t* out = alloc_out<uint8_t>(n_out);
+             launch_warp_mask_equi(upload(m), B, Hin, Win, out, K, Hout,
+-                                  Wout, d_face, d_axes);
++                                  Wout, d_face, d_axes, false);
+             readback_b(out, n_out);
+         }
+         {
+diff --git a/src/backend/vulkan/kernels/BackgroundPano.cpp b/src/backend/vulkan/kernels/BackgroundPano.cpp
+new file mode 100644
+index 00000000..64a2c546
+--- /dev/null
++++ b/src/backend/vulkan/kernels/BackgroundPano.cpp
+@@ -0,0 +1,103 @@
++// Launcher for shaders/background_pano.slang.
++
++#include <kernels/background/BackgroundPano.h>
++#include <core/Common.cuh>
++
++#include "backend/vulkan/kernels/KernelCommon.h"
++
++namespace {
++
++// Must match BackgroundPanoFwdParams in shaders/background_pano.slang.
++struct BackgroundPanoFwdParams {
++    uint64_t viewmats, intrins, dist_coeffs, texels, lut_basis, out_img;
++    uint32_t width, height, B;
++    int32_t camera_model;
++    uint32_t pw, ph;
++};
++static_assert(sizeof(BackgroundPanoFwdParams) == 6 * 8 + 6 * 4,
++              "params layout must match the slang struct");
++
++int64_t _batch_count(const TorchTensorView& t, int64_t per_item) {
++    int64_t n = 1;
++    for (auto s : std::get<2>(t)) n *= s;
++    return n / per_item;
++}
++
++}  // namespace
++
++void render_background_pano_forward(
++    int w,
++    int h,
++    std::string camera_model,
++    std::string distortion,
++    TorchTensorView viewmats,
++    TorchTensorView intrins,
++    TorchTensorView dist_coeffs,
++    const uint32_t* texels,
++    const float* lut_basis,
++    int pw,
++    int ph,
++    TorchTensorView out_color
++) {
++    const vkk::CamDistSpec cd = vkk::cam_dist_spec(camera_model, distortion);
++    int64_t b = _batch_count(out_color, (int64_t)h * w * 3);
++    if (b * h * w == 0) return;
++    if (_batch_count(viewmats, 16) != b || _batch_count(intrins, 4) != b)
++        throw std::runtime_error(
++            "viewmats/intrins must have batch dim matching out_color");
++
++    BackgroundPanoFwdParams p{};
++    p.viewmats = std::get<0>(viewmats);
++    p.intrins = std::get<0>(intrins);
++    p.dist_coeffs = vkk::or_fallback(std::get<0>(dist_coeffs));
++    p.texels = (uint64_t)texels;
++    p.lut_basis = (uint64_t)lut_basis;
++    p.out_img = std::get<0>(out_color);
++    p.width = (uint32_t)w;
++    p.height = (uint32_t)h;
++    p.B = (uint32_t)b;
++    p.camera_model = (int32_t)cd.cam;
++    p.pw = (uint32_t)pw;
++    p.ph = (uint32_t)ph;
++
++    vkk::dispatch("background_pano.background_pano_fwd",
++                  backend::vk::SpecList{cd.dist},
++                  (uint32_t)((w + 127) / 128), (uint32_t)h, (uint32_t)b, &p,
++                  sizeof(p));
++}
++
++namespace {
++
++// Must match SkyAlphaBwdParams in shaders/sky_alpha.slang.
++struct SkyAlphaBwdParams {
++    uint64_t codes, ref_rgb, bg_rgb, v_Ts;
++    uint32_t width, height, B;
++    int32_t Wm, Hm;
++    float scale, lo, hi;
++};
++static_assert(sizeof(SkyAlphaBwdParams) == 4 * 8 + 8 * 4,
++              "params layout must match the slang struct");
++
++}  // namespace
++
++void sky_alpha_backward(int w, int h, int b, const uint8_t* codes, int wm, int hm,
++                        const float* ref_rgb, const float* bg_rgb, float* v_Ts,
++                        float scale, float lo, float hi) {
++    if ((int64_t)b * h * w == 0) return;
++    SkyAlphaBwdParams p{};
++    p.codes = (uint64_t)codes;
++    p.ref_rgb = (uint64_t)ref_rgb;
++    p.bg_rgb = (uint64_t)bg_rgb;
++    p.v_Ts = (uint64_t)v_Ts;
++    p.width = (uint32_t)w;
++    p.height = (uint32_t)h;
++    p.B = (uint32_t)b;
++    p.Wm = wm;
++    p.Hm = hm;
++    p.scale = scale;
++    p.lo = lo;
++    p.hi = hi;
++    vkk::dispatch("sky_alpha.sky_alpha_bwd", backend::vk::SpecList{},
++                  (uint32_t)((w + 127) / 128), (uint32_t)h, (uint32_t)b, &p,
++                  sizeof(p));
++}
+diff --git a/src/backend/vulkan/kernels/RasterizeBwd.cpp b/src/backend/vulkan/kernels/RasterizeBwd.cpp
+index 41951cf7..4c7c75f9 100644
+--- a/src/backend/vulkan/kernels/RasterizeBwd.cpp
++++ b/src/backend/vulkan/kernels/RasterizeBwd.cpp
+@@ -109,7 +109,8 @@ std::tuple<
+     if (aw) {
+         o_accum_weight.resize(PoolSlot::RasterBwdAccumWeight,
+                               num_splats * accum_lanes(accum_mode));
+-        o_accum_weight.zero();
++        // Normal sums across calls; engine_bake_normals_begin zeroes it.
++        if (accum_mode != DensifyAccumMode::Normal) o_accum_weight.zero();
+     }
+ 
+     const uint32_t I = (uint32_t)render_Ts.size<0>();
+@@ -249,7 +250,8 @@ std::tuple<
+     if (aw) {
+         o_accum_weight.resize(PoolSlot::RasterBwdAccumWeight,
+                               num_splats * accum_lanes(accum_mode));
+-        o_accum_weight.zero();
++        // Normal sums across calls; engine_bake_normals_begin zeroes it.
++        if (accum_mode != DensifyAccumMode::Normal) o_accum_weight.zero();
+     }
+ 
+     const uint32_t I = (uint32_t)render_Ts.size<0>();
+@@ -335,3 +337,31 @@ std::tuple<
+     return std::make_tuple(v_splats_w.value(), v_splats_s.value(),
+                            v_viewmats_buf, o_accum_weight);
+ }
++
++namespace {
++
++// Must match BakeNormalsVdnParams in shaders/bake_normals.slang.
++struct BakeNormalsVdnParams {
++    uint64_t view, sums, means;
++    uint32_t n;
++    float cx, cy, cz;
++};
++static_assert(sizeof(BakeNormalsVdnParams) == 3 * 8 + 4 * 4,
++              "params layout must match the slang struct");
++
++}  // namespace
++
++void bake_normals_vdn_fold(const float* view, float* sums, const float* means,
++                           int64_t n, const float center[3]) {
++    if (n <= 0) return;
++    BakeNormalsVdnParams p{};
++    p.view = (uint64_t)view;
++    p.sums = (uint64_t)sums;
++    p.means = (uint64_t)means;
++    p.n = (uint32_t)n;
++    p.cx = center[0];
++    p.cy = center[1];
++    p.cz = center[2];
++    vkk::dispatch("bake_normals.bake_normals_vdn", backend::vk::SpecList{},
++                  (uint32_t)((n + 255) / 256), 1, 1, &p, sizeof(p));
++}
+diff --git a/src/backend/vulkan/kernels/Warp.cpp b/src/backend/vulkan/kernels/Warp.cpp
+index fdc7df25..f07fe65c 100644
+--- a/src/backend/vulkan/kernels/Warp.cpp
++++ b/src/backend/vulkan/kernels/Warp.cpp
+@@ -47,8 +47,9 @@ struct WarpMaskParams {
+     int32_t camera_model;
+     int32_t ref_H, ref_W;
+     uint32_t wgs_per_row;
++    int32_t value_mode, _pad0;
+ };
+-static_assert(sizeof(WarpMaskParams) == 8 * 8 + 10 * 4,
++static_assert(sizeof(WarpMaskParams) == 8 * 8 + 12 * 4,
+               "params layout must match the slang struct");
+ 
+ // Mirrors BytesToFloatParams in shaders/warp.slang.
+@@ -259,7 +260,8 @@ void launch_warp_mask_wide(
+     int B, int Hin, int Win,
+     uint8_t* d_byte_out, int K, int Hout, int Wout,
+     const float* d_post_intrins,
+-    const float* d_axes)
++    const float* d_axes,
++    int value_mode)
+ {
+     WarpMaskParams p{};
+     p.intrins = vkk::or_fallback(d_intrins);
+@@ -272,6 +274,7 @@ void launch_warp_mask_wide(
+     p.post_intrins = vkk::or_fallback(d_post_intrins);
+     p.B = B; p.Hin = Hin; p.Win = Win;
+     p.K = K; p.Hout = Hout; p.Wout = Wout;
++    p.value_mode = value_mode;
+     const vkk::CamDistSpec cd = vkk::cam_dist_spec(camera_model, distortion);
+     p.camera_model = (int)cd.cam;
+     int64_t words = ((int64_t)B * K * Hout * Wout + 3) / 4;
+@@ -285,7 +288,8 @@ void launch_warp_mask_equi(
+     int B, int Hin, int Win,
+     uint8_t* d_byte_out, int K, int Hout, int Wout,
+     const float* d_post_intrins,
+-    const float* d_axes)
++    const float* d_axes,
++    int value_mode)
+ {
+     WarpMaskParams p{};
+     p.intrins = vkk::or_fallback(nullptr);
+@@ -298,6 +302,7 @@ void launch_warp_mask_equi(
+     p.post_intrins = vkk::or_fallback(d_post_intrins);
+     p.B = B; p.Hin = Hin; p.Win = Win;
+     p.K = K; p.Hout = Hout; p.Wout = Wout;
++    p.value_mode = value_mode;
+     p.camera_model = (int)CameraModelType::EQUIRECTANGULAR;
+     int64_t words = ((int64_t)B * K * Hout * Wout + 3) / 4;
+     vkk::dispatch_flat("warp.warp_mask_equi", {}, words, 256, &p, sizeof(p),
+diff --git a/src/backend/vulkan/shaders/background_pano.slang b/src/backend/vulkan/shaders/background_pano.slang
+new file mode 100644
+index 00000000..42e4f47f
+--- /dev/null
++++ b/src/backend/vulkan/shaders/background_pano.slang
+@@ -0,0 +1,94 @@
++// Fixed equirectangular sky behind the splats (background_mode = pano): the
++// world ray of background_sh.slang, then a bilinear lookup wrapped in
++// longitude. The panorama is not trained, so there is no backward.
++//
++// Texels are RGBA8 display values; the 256-entry lut maps a level to the
++// splat's working space. The 9 floats after it are the panorama's forward,
++// right and up in the training world frame (longitude 0 = forward).
++
++#define CudaDeviceExport ForceInline
++#include "int64_compat.slang"
++#include "shaders/projection_utils.slang"
++#undef CudaDeviceExport
++#include "dist_spec.slang"
++
++struct BackgroundPanoFwdParams {  // 72 bytes: pushed directly
++    float* viewmats;     // [B,16] row-major world->camera
++    float4* intrins;     // [B] fx, fy, cx, cy
++    float* dist_coeffs;  // [B,8] or null
++    uint* texels;        // [ph,pw] RGBA8
++    float* lut_basis;    // [256] lut, then [9] forward, right, up
++    float* out_img;      // [B,H,W,3]
++    uint32_t width;
++    uint32_t height;
++    uint32_t B;
++    int camera_model;
++    uint32_t pw;
++    uint32_t ph;
++};
++
++#define _bg_ray(D) \
++    ray_ok = pixel_ray<D>(p.dist_coeffs, bi, p.camera_model, uv, raydir)
++
++[ForceInline]
++float3 _pano_texel(uint* texels, float* lut, uint pw, uint x, uint y) {
++    uint t = texels[y * pw + x];
++    return float3(lut[t & 0xffu], lut[(t >> 8) & 0xffu], lut[(t >> 16) & 0xffu]);
++}
++
++[shader("compute")]
++[numthreads(128, 1, 1)]
++void background_pano_fwd(uint3 gtid: SV_DispatchThreadID,
++                         uniform BackgroundPanoFwdParams p) {
++    uint px = gtid.x, py = gtid.y, bi = gtid.z;
++    if (px >= p.width || py >= p.height || bi >= p.B) return;
++    uint pix_id = (bi * p.height + py) * p.width + px;
++
++    float* vm = p.viewmats + bi * 16;
++    float3x3 R;
++    [ForceUnroll]
++    for (int r = 0; r < 3; r++)
++        R[r] = float3(vm[4 * r + 0], vm[4 * r + 1], vm[4 * r + 2]);
++    float4 intrin = p.intrins[bi];
++    float2 uv = float2((float(px) + 0.5f - intrin.z) / intrin.x,
++                       (float(py) + 0.5f - intrin.w) / intrin.y);
++
++    float3 color = float3(0.0f);
++    float3 raydir = float3(0.0f);
++    bool ray_ok = false;
++    SS_DISPATCH_DIST(_bg_ray)
++    if (ray_ok) {
++        float3 d = normalize(transform_ray_d(R, raydir));
++        float* b = p.lut_basis + 256;
++        float3 fwd = float3(b[0], b[1], b[2]);
++        float3 right = float3(b[3], b[4], b[5]);
++        float3 up = float3(b[6], b[7], b[8]);
++        const float kPi = 3.14159265358979f;
++        float lon = atan2(dot(d, right), dot(d, fwd));
++        float lat = asin(clamp(dot(d, up), -1.0f, 1.0f));
++        float x = (lon / (2.0f * kPi) + 0.5f) * float(p.pw) - 0.5f;
++        float y = clamp((0.5f - lat / kPi) * float(p.ph) - 0.5f, 0.0f,
++                        float(p.ph - 1));
++        float x0 = floor(x), y0 = floor(y);
++        float fx = x - x0, fy = y - y0;
++        int iw = int(p.pw);
++        uint xa = uint(((int(x0) % iw) + iw) % iw);
++        uint xb = (xa + 1u) % p.pw;
++        uint ya = uint(y0);
++        uint yb = min(ya + 1u, p.ph - 1u);
++        float3 top = lerp(_pano_texel(p.texels, p.lut_basis, p.pw, xa, ya),
++                          _pano_texel(p.texels, p.lut_basis, p.pw, xb, ya), fx);
++        float3 bot = lerp(_pano_texel(p.texels, p.lut_basis, p.pw, xa, yb),
++                          _pano_texel(p.texels, p.lut_basis, p.pw, xb, yb), fx);
++        color = lerp(top, bot, fy);
++    }
++    p.out_img[3 * pix_id + 0] = color.x;
++    p.out_img[3 * pix_id + 1] = color.y;
++    p.out_img[3 * pix_id + 2] = color.z;
++}
++
++#undef _bg_ray
++
++// Declared last: spec IDs follow declaration order (see dist_spec.slang).
++[SpecializationConstant]
++const int kDistortion = 0;
+diff --git a/src/backend/vulkan/shaders/bake_normals.slang b/src/backend/vulkan/shaders/bake_normals.slang
+new file mode 100644
+index 00000000..6fdc5c72
+--- /dev/null
++++ b/src/backend/vulkan/shaders/bake_normals.slang
+@@ -0,0 +1,46 @@
++// render --bake-normals with view-dependent lanes: folds one call's 10 lanes
++// per splat into the run's 28. d, the unit vector from the camera center to
++// the splat, is constant per splat in a call (faces share their center), so
++// its lanes are the call's w and w*n times d. It leaves `view` zeroed.
++
++struct BakeNormalsVdnParams {  // 40 bytes: pushed directly
++    float* view;   // [N, 10] this call's sums
++    float* sums;   // [N, 28] the run's
++    float* means;  // [N, 3]
++    uint n;
++    float cx;
++    float cy;
++    float cz;
++};
++
++[shader("compute")]
++[numthreads(256, 1, 1)]
++void bake_normals_vdn(uint3 gtid: SV_DispatchThreadID,
++                      uniform BakeNormalsVdnParams p) {
++    uint i = gtid.x;
++    if (i >= p.n) return;
++    float v[10];
++    for (int k = 0; k < 10; k++) v[k] = p.view[10 * i + k];
++    if (v[0] <= 0.0f) return;  // w = 0 leaves all ten lanes 0
++    for (int k = 0; k < 10; k++) p.view[10 * i + k] = 0.0f;  // ready for the next call
++    uint o = 28 * i;
++    for (int k = 0; k < 10; k++) p.sums[o + k] += v[k];
++    float3 d = float3(p.means[3 * i] - p.cx, p.means[3 * i + 1] - p.cy,
++                      p.means[3 * i + 2] - p.cz);
++    float len = length(d);
++    if (len <= 0.0f) return;
++    d /= len;
++    float w = v[0];
++    p.sums[o + 10] += w * d.x;
++    p.sums[o + 11] += w * d.y;
++    p.sums[o + 12] += w * d.z;
++    p.sums[o + 13] += w * d.x * d.x;
++    p.sums[o + 14] += w * d.x * d.y;
++    p.sums[o + 15] += w * d.x * d.z;
++    p.sums[o + 16] += w * d.y * d.y;
++    p.sums[o + 17] += w * d.y * d.z;
++    p.sums[o + 18] += w * d.z * d.z;
++    float dj[3] = {d.x, d.y, d.z};
++    for (int j = 0; j < 3; j++)
++        for (int k = 0; k < 3; k++) p.sums[o + 19 + 3 * j + k] += dj[j] * v[1 + k];
++}
+diff --git a/src/backend/vulkan/shaders/rasterize_bwd.slang b/src/backend/vulkan/shaders/rasterize_bwd.slang
+index c60c480d..baf71e8b 100644
+--- a/src/backend/vulkan/shaders/rasterize_bwd.slang
++++ b/src/backend/vulkan/shaders/rasterize_bwd.slang
+@@ -28,7 +28,7 @@ const int kDistType = 0;      // 0 None | 1 D | 2 RGB_D
+ const int kOutputMedian = 0;
+ [SpecializationConstant]
+ const int kAccumWeight = 0;   // DensifyAccumMode
+-static const int kAccumMax = 1, kAccumSum = 2, kAccumAvg = 3;
++static const int kAccumMax = 1, kAccumSum = 2, kAccumAvg = 3, kAccumNormal = 4;
+ [SpecializationConstant]
+ const int kViewmatGrad = 0;   // 3dgut entry only
+ [SpecializationConstant]
+@@ -57,7 +57,9 @@ void _rb_atomic_add(float* addr, float v) {
+ // workgroups per SM to the hardware cap of 24, and 19% off the kernel.
+ static const int RB_DIST_N = kDistType != 0 ? (int)RB_BLOCK : 1;
+ static const int RB_MED_N = kOutputMedian != 0 ? (int)RB_BLOCK : 1;
+-static const int RB_AW_N = kAccumWeight != 0 ? (int)RB_BLOCK : 1;
++static const int RB_AW_N =
++    kAccumWeight != 0 && kAccumWeight != kAccumNormal ? (int)RB_BLOCK : 1;
++static const int RB_AWN_N = kAccumWeight == kAccumNormal ? (int)RB_BLOCK : 1;
+ static const int RB_VMG_N = kViewmatGrad != 0 ? (int)RB_BLOCK : 1;
+ 
+ // ---- shared pixel state (indexed by local pixel id 0..63) ----------------
+@@ -68,6 +70,7 @@ groupshared float4 _rb_S[RB_DIST_N];     // distortion second moments S
+ groupshared float4 _rb_vdist[RB_DIST_N]; // v of distortion image
+ groupshared float _rb_W[RB_DIST_N];      // 1 - T_final
+ groupshared float _rb_awmap[RB_AW_N];
++groupshared float4 _rb_awn[RB_AWN_N];   // (weight, world normal)
+ groupshared float _rb_medv[RB_MED_N];
+ groupshared float _rb_medzg[RB_MED_N];
+ groupshared float _rb_medzf[RB_MED_N];
+@@ -141,7 +144,9 @@ void _rb_load_pixel_state(
+         _rb_vdist[pix] = v_d;
+         _rb_W[pix] = Wr;
+     }
+-    if (kAccumWeight != 0)
++    if (kAccumWeight == kAccumNormal)
++        _rb_awn[pix] = inside ? ((float4*)awmap)[image_pix] : float4(0.0f);
++    else if (kAccumWeight != 0)
+         _rb_awmap[pix] = inside ? awmap[image_pix] : 0.0f;
+     if (kOutputMedian != 0) {
+         _rb_medv[pix] = inside ? v_median[image_pix] : 0.0f;
+@@ -286,6 +291,50 @@ void _rb2_alpha_vjp(Frag2d_ s, float2 delta, float sigma, float vis,
+     }
+ }
+ 
++// kAccumNormal lanes per splat: w, w*n (3), w*n*n^T upper (xx xy xz yy yz zz).
++struct AccNrm_ { float3 n; float3 d; float3 o; };
++
++[ForceInline]
++void _rb_accum(int pix_id, float w, inout float aw, inout float aw_den,
++               inout AccNrm_ an) {
++    if (kAccumWeight == kAccumMax)
++        aw = max(aw, _rb_awmap[pix_id] * w);
++    else if (kAccumWeight == kAccumNormal) {
++        float4 a = _rb_awn[pix_id];
++        float wm = a.x * w;
++        aw += wm;
++        an.n += wm * a.yzw;
++        an.d += wm * a.yzw * a.yzw;
++        an.o += wm * float3(a.y * a.z, a.y * a.w, a.z * a.w);
++    } else {
++        aw += _rb_awmap[pix_id] * w;
++        if (kAccumWeight == kAccumAvg) aw_den += w;
++    }
++}
++
++[ForceInline]
++void _rb_accum_flush(uint* o, float* o_den, uint wid, float aw, float aw_den,
++                     AccNrm_ an) {
++    if (kAccumWeight == kAccumMax) {
++        atomic_max_f32_nonneg(o + wid, aw);
++    } else if (kAccumWeight == kAccumNormal) {
++        float* r = (float*)o + 10 * wid;
++        atomic_add_f32(r, aw);
++        atomic_add_f32(r + 1, an.n.x);
++        atomic_add_f32(r + 2, an.n.y);
++        atomic_add_f32(r + 3, an.n.z);
++        atomic_add_f32(r + 4, an.d.x);
++        atomic_add_f32(r + 5, an.o.x);
++        atomic_add_f32(r + 6, an.o.y);
++        atomic_add_f32(r + 7, an.d.y);
++        atomic_add_f32(r + 8, an.o.z);
++        atomic_add_f32(r + 9, an.d.z);
++    } else if (kAccumWeight != 0) {
++        atomic_add_f32((float*)o + wid, aw);
++        if (kAccumWeight == kAccumAvg) atomic_add_f32(o_den + wid, aw_den);
++    }
++}
++
+ // One sweep step for the 2D entry; early-outs are plain returns so the
+ // caller's barrier is never skipped.
+ [ForceInline]
+@@ -293,7 +342,7 @@ void _rb2_step(int pix_id, int splat_idx, bool active,
+                uint wg_y, uint wg_z, Frag2d_ splat,
+                inout Frag2d_ v_splat,
+                inout float accum_weight, inout float accum_weight_den,
+-               inout bool touched) {
++               inout AccNrm_ accum_n, inout bool touched) {
+     if (pix_id < 0 || pix_id >= (int)RB_BLOCK || !active) return;
+     if (splat_idx > _rb_bin[pix_id]) return;
+     int gx = int(wg_z * TILE_SIZE_DX) + pix_id % (int)TILE_SIZE_DX;
+@@ -319,13 +368,8 @@ void _rb2_step(int pix_id, int splat_idx, bool active,
+         float T0 = _rb_Tg[pix_id].x;  // just updated: T0 stored in .x
+         // CUDA computes the weight with the pre-update T0 = T1/(1-alpha);
+         // _rb_pixel_grad stored exactly that, so reuse it.
+-        float w = alpha * T0;
+-        if (kAccumWeight == kAccumMax)
+-            accum_weight = max(accum_weight, _rb_awmap[pix_id] * w);
+-        else {
+-            accum_weight += _rb_awmap[pix_id] * w;
+-            if (kAccumWeight == kAccumAvg) accum_weight_den += w;
+-        }
++        _rb_accum(pix_id, alpha * T0, accum_weight, accum_weight_den,
++                  accum_n);
+     }
+ }
+ 
+@@ -457,11 +501,13 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                                float3(0.0f)};
+             float accum_weight = 0.0f;
+             float accum_weight_den = 0.0f;
++            AccNrm_ accum_n = {float3(0.0f), float3(0.0f), float3(0.0f)};
+             bool touched = false;
+ 
+             for (int t = 0; t < batch_size + (int)RB_BLOCK - 1; t++) {
+                 _rb2_step(t - int(tid), splat_idx, active, wg.y, wg.z, splat,
+-                          v_splat, accum_weight, accum_weight_den, touched);
++                          v_splat, accum_weight, accum_weight_den, accum_n,
++                          touched);
+                 GroupMemoryBarrierWithGroupSync();
+             }
+ 
+@@ -479,14 +525,8 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                 _rb_atomic_add(v_row + SCR2_RGB, v_splat.rgb.x);
+                 _rb_atomic_add(v_row + SCR2_RGB + 1, v_splat.rgb.y);
+                 _rb_atomic_add(v_row + SCR2_RGB + 2, v_splat.rgb.z);
+-                if (kAccumWeight == kAccumMax)
+-                    atomic_max_f32_nonneg(p.o_accum_weight + wid, accum_weight);
+-                else if (kAccumWeight != 0) {
+-                    atomic_add_f32((float*)p.o_accum_weight + wid, accum_weight);
+-                    if (kAccumWeight == kAccumAvg)
+-                        atomic_add_f32(p.o_accum_weight_den + wid,
+-                                       accum_weight_den);
+-                }
++                _rb_accum_flush(p.o_accum_weight, p.o_accum_weight_den, wid,
++                                accum_weight, accum_weight_den, accum_n);
+             }
+         }
+         GroupMemoryBarrierWithGroupSync();  // done reading surv[]
+@@ -572,7 +612,7 @@ struct VFrag3dgut_ {
+ void _rb3_step(Raster3dgutBwdParams p, int pix_id, int splat_idx,
+                bool active, float3 ray_o, Frag3dgut_ splat,
+                inout VFrag3dgut_ v_splat, inout float accum_weight,
+-               inout float accum_weight_den,
++               inout float accum_weight_den, inout AccNrm_ accum_n,
+                inout float3 total_v_ray_o) {
+     if (pix_id < 0 || pix_id >= (int)RB_BLOCK || !active) return;
+     float4 rb = _rb_raybin[pix_id];
+@@ -617,13 +657,8 @@ void _rb3_step(Raster3dgutBwdParams p, int pix_id, int splat_idx,
+ 
+     if (kAccumWeight != 0) {
+         float T0 = _rb_Tg[pix_id].x;
+-        float w = alpha * T0;
+-        if (kAccumWeight == kAccumMax)
+-            accum_weight = max(accum_weight, _rb_awmap[pix_id] * w);
+-        else {
+-            accum_weight += _rb_awmap[pix_id] * w;
+-            if (kAccumWeight == kAccumAvg) accum_weight_den += w;
+-        }
++        _rb_accum(pix_id, alpha * T0, accum_weight, accum_weight_den,
++                  accum_n);
+     }
+     if (kViewmatGrad != 0) {
+         total_v_ray_o += v_ray_o_a + v_ray_o_c;
+@@ -814,10 +849,11 @@ void rasterize_bwd_3dgut(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+             v_splat.rgb = float3(0.0f);
+             float accum_weight = 0.0f;
+             float accum_weight_den = 0.0f;
++            AccNrm_ accum_n = {float3(0.0f), float3(0.0f), float3(0.0f)};
+ 
+             for (int t = 0; t < batch_size + (int)RB_BLOCK - 1; t++) {
+                 _rb3_step(p, t - int(tid), splat_idx, active, ray_o, splat,
+-                          v_splat, accum_weight, accum_weight_den,
++                          v_splat, accum_weight, accum_weight_den, accum_n,
+                           total_v_ray_o);
+                 GroupMemoryBarrierWithGroupSync();
+             }
+@@ -842,16 +878,9 @@ void rasterize_bwd_3dgut(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                 _rb_atomic_add(v_row + SCRG_RGB, v_splat.rgb.x);
+                 _rb_atomic_add(v_row + SCRG_RGB + 1, v_splat.rgb.y);
+                 _rb_atomic_add(v_row + SCRG_RGB + 2, v_splat.rgb.z);
+-                if (kAccumWeight == kAccumMax)
+-                    atomic_max_f32_nonneg(p.o_accum_weight + splat_wid,
+-                                          accum_weight);
+-                else if (kAccumWeight != 0) {
+-                    atomic_add_f32((float*)p.o_accum_weight + splat_wid,
+-                                   accum_weight);
+-                    if (kAccumWeight == kAccumAvg)
+-                        atomic_add_f32(p.o_accum_weight_den + splat_wid,
+-                                       accum_weight_den);
+-                }
++                _rb_accum_flush(p.o_accum_weight, p.o_accum_weight_den,
++                                splat_wid, accum_weight, accum_weight_den,
++                                accum_n);
+             }
+         }
+ 
+diff --git a/src/backend/vulkan/shaders/sky_alpha.slang b/src/backend/vulkan/shaders/sky_alpha.slang
+new file mode 100644
+index 00000000..ad377f5b
+--- /dev/null
++++ b/src/backend/vulkan/shaders/sky_alpha.slang
+@@ -0,0 +1,46 @@
++// Sky alpha loss, backward only (background_mode = pano with sky masks):
++// L = w * mean over the batch's pixels of alpha * k, alpha = 1 - Ts, so each
++// pixel adds -w * k / N to v_Ts. k is 1 on sky (code 3); on the edge band
++// (code 2) it ramps from 1 to 0 as |photo - panorama| goes from lo to hi, so
++// only the band pixels that look like the sky are made transparent.
++
++#include "int64_compat.slang"
++#include "int8_compat.slang"
++
++struct SkyAlphaBwdParams {  // 64 bytes: pushed directly
++    uint* codes;      // [B, Hm, Wm] u8 sky codes
++    float* ref_rgb;   // [B, H, W, 3]
++    float* bg_rgb;    // [B, H, W, 3] the panorama behind each pixel
++    float* v_Ts;      // [B, H, W] accumulated into
++    uint32_t width;
++    uint32_t height;
++    uint32_t B;
++    int Wm;
++    int Hm;
++    float scale;      // w / N
++    float lo;
++    float hi;
++};
++
++[shader("compute")]
++[numthreads(128, 1, 1)]
++void sky_alpha_bwd(uint3 gtid: SV_DispatchThreadID,
++                   uniform SkyAlphaBwdParams p) {
++    uint px = gtid.x, py = gtid.y, bi = gtid.z;
++    if (px >= p.width || py >= p.height || bi >= p.B) return;
++    uint pix = (bi * p.height + py) * p.width + px;
++
++    int xm = min(p.Wm - 1, int(float(px) * float(p.Wm) / float(p.width)));
++    int ym = min(p.Hm - 1, int(float(py) * float(p.Hm) / float(p.height)));
++    uint code = u8_load(p.codes, (bi * uint(p.Hm) + uint(ym)) * uint(p.Wm) + uint(xm));
++
++    float k = 0.0f;
++    if (code == 3u) {
++        k = 1.0f;
++    } else if (code == 2u) {
++        float3 d = abs(float3(p.ref_rgb[3 * pix], p.ref_rgb[3 * pix + 1], p.ref_rgb[3 * pix + 2]) -
++                       float3(p.bg_rgb[3 * pix], p.bg_rgb[3 * pix + 1], p.bg_rgb[3 * pix + 2]));
++        k = clamp((p.hi - (d.x + d.y + d.z) / 3.0f) / (p.hi - p.lo), 0.0f, 1.0f);
++    }
++    if (k > 0.0f) p.v_Ts[pix] -= p.scale * k;
++}
+diff --git a/src/backend/vulkan/shaders/warp.slang b/src/backend/vulkan/shaders/warp.slang
+index 70827733..3e91621c 100644
+--- a/src/backend/vulkan/shaders/warp.slang
++++ b/src/backend/vulkan/shaders/warp.slang
+@@ -505,7 +505,7 @@ void warp_normal_equi(uniform WarpParams p, uint3 wg: SV_GroupID,
+ // map to whole u32 OUTPUT words in the flat [B, K, Hout, Wout] byte space:
+ // each thread decodes its 4 byte positions independently and stores one
+ // word, so there is exactly one writer per word and no atomics.
+-struct WarpMaskParams {    // 104 bytes: pushed directly
++struct WarpMaskParams {    // 112 bytes: pushed directly
+     float* intrins;        // [B, 4]
+     float* dist_coeffs;    // [B, 8]
+     int* source_models;    // [B]
+@@ -524,6 +524,8 @@ struct WarpMaskParams {    // 104 bytes: pushed directly
+     int ref_H;  // intrinsics reference resolution (redistort entry)
+     int ref_W;
+     uint wgs_per_row;
++    int value_mode;  // 0: nonzero -> 1, 1: copy the byte, 2: sky codes 1-2 -> 1
++    int _pad0;
+ };
+ 
+ [ForceInline]
+@@ -557,7 +559,10 @@ uint _wp_mask_byte<D : ICameraDistortion>(WarpMaskParams p, uint n,
+         if (xs < 0 || xs >= p.Win || ys < 0 || ys >= p.Hin) return 0u;
+     }
+     gindex_t idx = gindex_t(bid) * p.Hin * p.Win + gindex_t(ys) * p.Win + xs;
+-    return _wp_load(p.src, idx, kElemU8) != 0.0f ? 1u : 0u;
++    float v = _wp_load(p.src, idx, kElemU8);
++    if (p.value_mode == 1) return uint(v);
++    if (p.value_mode == 2) return (v == 1.0f || v == 2.0f) ? 1u : 0u;
++    return v != 0.0f ? 1u : 0u;
+ }
+ 
+ [ForceInline]
+diff --git a/src/config/TrainConfig.h b/src/config/TrainConfig.h
+index 04df5cd5..faeddbdc 100644
+--- a/src/config/TrainConfig.h
++++ b/src/config/TrainConfig.h
+@@ -187,9 +187,14 @@ inline bool train_choices_free_form(const char* choices) {
+     X(std::string, primitive, "3dgs", "splats", "basic", "3dgs|mip|3dgut")   \
+     X(int, sh_degree, 3, "splats", "basic", "")                              \
+     X(int, sh_degree_warmup_every, 1000, "splats", "expert", "")             \
+-    X(std::string, background_mode, "color", "splats", "basic", "color|noise|pseudorandom|random|sh") \
++    X(std::string, background_mode, "color", "splats", "basic", "color|noise|pseudorandom|random|sh|pano") \
+     X(TrainVec3f, background_color, train_v3f(0.0f, 0.0f, 0.0f), "splats", "basic", "") \
+     X(int, background_sh_degree, 4, "splats", "basic", "")                   \
++    X(std::string, sky_pano, "", "splats", "basic", "none")                  \
++    X(std::string, sky_mask_dir, "sky_masks", "splats", "basic", "")         \
++    X(int, sky_erode, 4, "splats", "advanced", "")                           \
++    X(int, sky_band, 12, "splats", "advanced", "")                           \
++    X(float, sky_alpha_weight, 0.1f, "splats", "basic", "")                  \
+     X(int, background_noise_warmup, 2000, "splats", "expert", "")            \
+     X(float, background_noise_pre_warmup, 0.25f, "splats", "expert", "")     \
+     X(bool, background_match_luminance, false, "splats", "advanced", "")     \
+diff --git a/src/core/PoolSlots.h b/src/core/PoolSlots.h
+index 04dcd6df..4c2dadc4 100644
+--- a/src/core/PoolSlots.h
++++ b/src/core/PoolSlots.h
+@@ -131,6 +131,7 @@ enum class SaveClass : uint8_t {
+   X(EngDensifyOversize             , "eng.densify.oversize",              Splat    , Never) \
+   X(EngDensifyOversizeWeight       , "eng.densify.oversize_weight",       Splat    , Never) \
+   X(EngRegionWeight                , "eng.region.weight",                 Splat    , Never) \
++  X(EngBakeNormalSums              , "eng.bake_normal_sums",              Splat    , Never) \
+   X(EngRegionProgram               , "eng.region.program",                Other    , Never) \
+   X(EngRegionFieldBvh              , "eng.region.field_bvh",              Other    , Never) \
+   X(EngRegionFieldSeeds            , "eng.region.field_seeds",            Other    , Never) \
+@@ -269,6 +270,8 @@ enum class SaveClass : uint8_t {
+   X(EngBgExponentByCam             , "eng.bg.exponent_by_cam",            Appearance, Never) \
+   X(EngBgSkyVBg                    , "eng.bg_sky.v_bg",                   Appearance, Never) \
+   X(EngBgSkyVSh                    , "eng.bg_sky.v_sh",                   Appearance, Never) \
++  X(EngBgPanoTexels                , "eng.bg_pano.texels",                Appearance, Never) \
++  X(EngBgPanoLutBasis              , "eng.bg_pano.lut_basis",             Appearance, Never) \
+   /* ---- PPISP ---- */ \
+   X(EngPpispParams                 , "eng.ppisp.params",                  Appearance, Always) \
+   X(EngPpispGrads                  , "eng.ppisp.grads",                   Appearance, Never) \
+@@ -293,6 +296,7 @@ enum class SaveClass : uint8_t {
+   X(GtDepth                        , "gt.depth",                          Image    , Never) \
+   X(GtNormal                       , "gt.normal",                         Image    , Never) \
+   X(GtAlpha                        , "gt.alpha",                          Image    , Never) \
++  X(GtSky                          , "gt.sky",                            Image    , Never) \
+   X(GtStagingU8                    , "gt.staging_u8",                     Image    , Never) \
+   X(GtStagingU16                   , "gt.staging_u16",                    Image    , Never) \
+   /* ---- camera table ---- */ \
+diff --git a/src/data/DataManager.cpp b/src/data/DataManager.cpp
+index 3f0521d4..87be5fca 100644
+--- a/src/data/DataManager.cpp
++++ b/src/data/DataManager.cpp
+@@ -533,6 +533,31 @@ void decode_mask_into(const std::string& path,
+     apply_boundary_offset(dst, dst_h, dst_w, boundary_offset_frac);
+ }
+ 
++// Turn a 0/1 mask into sky codes (DataManagerConfig::sky_mask_files), the
++// sky read from `path` at 128 and up; ignore (0) stays 0 whatever the sky says.
++void apply_sky_codes(const std::string& path, int h, int w, int erode, int band,
++                     int turns_cw, uint8_t* dst) {
++    std::vector<uint8_t> core((size_t)h * w, 0);
++    if (!path.empty()) {
++        int sw, sh, ch;
++        stbi_uc* img = stbi_load(path.c_str(), &sw, &sh, &ch, 1);
++        if (!img) throw std::runtime_error(decode_failure(path));
++        for (size_t i = 0; i < (size_t)sw * sh; ++i) img[i] = (uint8_t)(img[i] >= 128);
++        const stbi_uc* src = img;
++        std::vector<stbi_uc> turned;
++        turn_decoded(src, sw, sh, 1, turns_cw, turned);
++        if (sw == w && sh == h) std::memcpy(core.data(), src, core.size());
++        else cpu_nearest_resize_u8(src, sh, sw, core.data(), h, w);
++        stbi_image_free(img);
++    }
++    std::vector<uint8_t> grown = core;
++    if (erode > 0) edt::apply_mask_boundary_offset_in_place(core.data(), h, w, -(float)erode);
++    if (band > 0) edt::apply_mask_boundary_offset_in_place(grown.data(), h, w, (float)band);
++    else grown = core;
++    for (size_t i = 0; i < core.size(); ++i)
++        dst[i] = !dst[i] ? 0 : core[i] ? 3 : grown[i] ? 2 : 1;
++}
++
+ // An image's alpha as a 0/1 mask at dst_h x dst_w: area-resampled first, so a
+ // shrunk mask keeps the pixels at least half covered, then gated at 128.
+ void decode_alpha_mask_into(const std::string& path,
+@@ -961,6 +986,12 @@ private:
+     // Image i's mask at dst_h x dst_w, from whichever of mask_present's
+     // sources it has.
+     void decode_mask_of(int64_t i, int dst_h, int dst_w, uint8_t* dst) const;
++    // Fork: sky-coded masks, kept after their first decode in DISK mode too,
++    // since the two distance transforms cost ~16 cores a step and never change.
++    struct SkyMask { int h = 0, w = 0; std::vector<uint8_t> px; };
++    mutable std::mutex           _sky_mu;
++    mutable std::vector<SkyMask> _sky_cache;
++    void decode_mask01_of(int64_t i, int dst_h, int dst_w, uint8_t* dst) const;
+ 
+     // ---- Setup helpers ---------------------------------------------------
+     void probe_dtypes();
+@@ -1296,6 +1327,28 @@ void DataManagerImpl::warn_mask_aspect() const {
+ 
+ void DataManagerImpl::decode_mask_of(int64_t i, int dst_h, int dst_w,
+                                      uint8_t* dst) const {
++    const size_t n = (size_t)dst_h * dst_w;
++    const bool sky = !_cfg.sky_mask_files.empty();
++    if (sky && _cfg.cache_mode == CacheMode::DISK) {
++        std::lock_guard<std::mutex> lk(_sky_mu);
++        if (_sky_cache.empty()) _sky_cache.resize(_image_filenames.size());
++        const SkyMask& c = _sky_cache[(size_t)i];
++        if (c.h == dst_h && c.w == dst_w) {
++            std::memcpy(dst, c.px.data(), n);
++            return;
++        }
++    }
++    decode_mask01_of(i, dst_h, dst_w, dst);
++    if (!sky) return;
++    apply_sky_codes(_cfg.sky_mask_files[(size_t)i], dst_h, dst_w, _cfg.sky_erode,
++                    _cfg.sky_band, turns_of(i), dst);
++    if (_cfg.cache_mode != CacheMode::DISK) return;
++    std::lock_guard<std::mutex> lk(_sky_mu);
++    _sky_cache[(size_t)i] = SkyMask{dst_h, dst_w, std::vector<uint8_t>(dst, dst + n)};
++}
++
++void DataManagerImpl::decode_mask01_of(int64_t i, int dst_h, int dst_w,
++                                       uint8_t* dst) const {
+     const std::string& file = _mask_filenames[(size_t)i];
+     const int turns = turns_of(i);
+     if (!alpha_mask(i)) {
+diff --git a/src/data/DataManager.h b/src/data/DataManager.h
+index 7e42171d..a06a1428 100644
+--- a/src/data/DataManager.h
++++ b/src/data/DataManager.h
+@@ -113,6 +113,12 @@ struct DataManagerConfig {
+     bool  deficit_sampling  = false;
+     float deficit_power     = 0.5f;
+     float deficit_max_ratio = 8.0f;
++    // One sky mask file per input image (white = sky, "" = none). Non-empty
++    // turns every mask byte into a sky code: 0 ignore, 1 scene, 2 the band
++    // within sky_band px outside the sky eroded by sky_erode px, 3 that sky.
++    std::vector<std::string> sky_mask_files;
++    int sky_erode = 4;
++    int sky_band  = 12;
+ };
+ 
+ 
+diff --git a/src/engine/Engine.h b/src/engine/Engine.h
+index 49b68fb0..d4041209 100644
+--- a/src/engine/Engine.h
++++ b/src/engine/Engine.h
+@@ -74,6 +74,10 @@ void set_camera_params(
+     TorchTensorView dist_coeffs
+ );
+ 
++// The mask bytes carry sky codes (0 ignore, 1 scene, 2 band, 3 sky): the
++// uploads below split them into gt.sky and a 0/1 gt.alpha.
++void engine_set_mask_has_sky(bool on);
++
+ void set_training_data(
+     // RGB: float32 [0,1], uint8 [0,255], or uint16 [0,65535]. uint8/uint16
+     // uploaded as raw bytes; converted to float on the GPU.
+@@ -204,6 +208,18 @@ void engine_backward_from_render_grad(
+     TorchTensorView v_render_Ts      // [C, H, W, 1] float32
+ );
+ 
++// Each splat's largest weight (alpha * T) over the pixels of the last forward,
++// max-folded into host `acc` [n]: 0 = it adds nothing to that view. Runs the
++// raster backward with zero cotangents (spirula render --contrib).
++void engine_contribution_max(float* acc, int64_t n);
++
++// render --bake-normals, Vulkan only; sums stay on the device between views.
++// add takes `map` [C, H, W, 4] (weight, world normal) and, with `vdn`, the
++// views' shared camera center (train frame); read copies [n, 10 or 28].
++void engine_bake_normals_begin(bool vdn = false);
++void engine_bake_normals_add(const float* map, const float* cam_center = nullptr);
++void engine_bake_normals_read(float* acc, int64_t n);
++
+ // --- Optimizer step ---
+ 
+ void engine_optim_step(int step, const OptimConfig& cfg);
+@@ -277,6 +293,12 @@ void engine_init_background_color(const float color[3], int splat_transfer,
+ // whole table.
+ void engine_init_background_sh(
+     int sh_degree, int splat_transfer, bool splat_is_linear);
++// Skybox = a fixed equirect panorama, never trained. `rgba` is [ph, pw]
++// display-referred RGBA8; `basis` is forward, right, up in the training frame.
++void engine_init_background_pano(const uint32_t* rgba, int pw, int ph,
++                                 const float basis[9], int splat_transfer,
++                                 bool splat_is_linear);
++void engine_set_sky_alpha_weight(float w);
+ 
+ // Per-iter values for the next forward_3dgs blend. The loss scale pair is the
+ // LossConfig's, because the randomized backgrounds size their cells over the
+diff --git a/src/engine/EngineBackground.cpp b/src/engine/EngineBackground.cpp
+index 655c1e46..b0730c55 100644
+--- a/src/engine/EngineBackground.cpp
++++ b/src/engine/EngineBackground.cpp
+@@ -1,4 +1,5 @@
+-// Engine background blending (none / constant color / random noise / SH skybox).
++// Engine background blending (none / constant color / random noise / SH
++// skybox / fixed panorama).
+ //
+ // Forward runs inside forward_3dgs (so viewer renders blend too), out of place
+ // on fwd.renders.rgb, keeping the pre-blend buffer for the backward.
+@@ -14,6 +15,7 @@
+ #include "engine/EngineState.h"
+ 
+ #include "kernels/background/BackgroundSphericalHarmonics.cuh"
++#include "kernels/background/BackgroundPano.h"
+ #include "core/ColorSpace.h"
+ #include "kernels/pixelwise/PixelWise.cuh"
+ #include "kernels/optim/Optimizer.cuh"
+@@ -98,6 +100,37 @@ void engine_init_background_sh(int sh_degree, int splat_transfer,
+     bg.sh_optim_initialized = false;
+ }
+ 
++void engine_set_sky_alpha_weight(float w) { engine().background.sky_alpha_weight = w; }
++
++void engine_init_background_pano(const uint32_t* rgba, int pw, int ph,
++                                 const float basis[9], int splat_transfer,
++                                 bool splat_is_linear) {
++    if (pw <= 1 || ph <= 1)
++        throw std::runtime_error("engine_init_background_pano: empty panorama");
++    auto& bg = engine().background;
++    bg.mode            = EngineBackground::Mode::Pano;
++    bg.enabled         = true;
++    bg.splat_transfer  = splat_transfer;
++    bg.splat_is_linear = splat_is_linear;
++    bg.pano_w = pw;
++    bg.pano_h = ph;
++
++    const int64_t n = (int64_t)pw * ph;
++    bg.pano_texels.resize(PoolSlot::EngBgPanoTexels, n);
++    backend::memcpy_sync(bg.pano_texels.data_ptr(), rgba, (size_t)n * 4,
++                         backend::MemcpyKind::HostToDevice);
++
++    std::vector<float> lut(256 + 9);
++    const auto t = (colorspace::Transfer)splat_transfer;
++    for (int i = 0; i < 256; i++)
++        lut[i] = colorspace::display_to_working(i / 255.0f, t, splat_is_linear);
++    std::copy(basis, basis + 9, lut.begin() + 256);
++    bg.pano_lut_basis.resize(PoolSlot::EngBgPanoLutBasis, (int64_t)lut.size());
++    backend::memcpy_sync(bg.pano_lut_basis.data_ptr(), lut.data(),
++                         lut.size() * sizeof(float),
++                         backend::MemcpyKind::HostToDevice);
++}
++
+ 
+ // ============================================================================
+ // Helpers
+@@ -240,7 +273,9 @@ void _engine_background_forward() {
+         return;
+     }
+ 
+-    if (bg.mode != EngineBackground::Mode::Sh) {
++    const bool image_bg = bg.mode == EngineBackground::Mode::Sh ||
++                          bg.mode == EngineBackground::Mode::Pano;
++    if (!image_bg) {
+         bg.cur_block_px = _bg_block_px(bg, H, W);
+         const BgLumaViews lv = _bg_luma_views(bg);
+         blend_background_noise_forward(
+@@ -255,17 +290,24 @@ void _engine_background_forward() {
+         return;
+     }
+ 
+-    // ---- SH mode ----
+-    // Skybox SH into a per-batch image from engine state buffers directly (no
++    // ---- SH / pano mode ----
++    // Skybox into a per-batch image from engine state buffers directly (no
+     // R_wc / dist_coeffs gather); the kernel does the cam_indices indirection.
+     bg.fwd_background.resize(PoolSlot::EngBgSkyImage, C_batch, H, W);
+     TorchTensorView bg_image_tv = _dt3d_tv(bg.fwd_background);
+     BgShViews vs = _engine_bg_sh_views(C_batch);
+-    render_background_sh_forward(
+-        W, H, engine().camera.model_str,
+-        engine().camera.distortion_str, bg.sh_degree,
+-        vs.viewmats, vs.intrins, vs.dist_coeffs,
+-        vs.sh_coeffs, bg_image_tv);
++    if (bg.mode == EngineBackground::Mode::Pano)
++        render_background_pano_forward(
++            W, H, engine().camera.model_str, engine().camera.distortion_str,
++            vs.viewmats, vs.intrins, vs.dist_coeffs,
++            bg.pano_texels.data_ptr(), bg.pano_lut_basis.data_ptr(),
++            bg.pano_w, bg.pano_h, bg_image_tv);
++    else
++        render_background_sh_forward(
++            W, H, engine().camera.model_str,
++            engine().camera.distortion_str, bg.sh_degree,
++            vs.viewmats, vs.intrins, vs.dist_coeffs,
++            vs.sh_coeffs, bg_image_tv);
+ 
+     DeviceTensor3D<float3> bg_image(bg_image_tv);
+     blend_background_forward(bg.fwd_pre_blend_rgb, Ts_in, bg_image, post_rgb);
+@@ -309,7 +351,8 @@ void _engine_background_backward_hook(
+     DeviceTensor3D<float3> v_rgb(v_render_rgb);
+     DeviceTensor3D<float>  v_Ts_scratch_dt(v_Ts_scratch_tv);
+ 
+-    if (bg.mode != EngineBackground::Mode::Sh) {
++    if (bg.mode != EngineBackground::Mode::Sh &&
++        bg.mode != EngineBackground::Mode::Pano) {
+         // Pre-blend, not post: the overexposure term needs the unclamped
+         // composite, which the blend output cannot recover. Passing post-blend
+         // was harmless only while the affine derivative was the sole reader.
+@@ -333,7 +376,7 @@ void _engine_background_backward_hook(
+                 v_out, v_rgb, v_Ts_scratch_dt);
+         }
+     } else {
+-        // SH mode: full blend backward gives v_background; propagate to v_sh.
++        // SH / pano: full blend backward gives v_background; SH propagates it.
+         DeviceTensor3D<float3> rgb_pre (bg.fwd_pre_blend_rgb);
+         DeviceTensor3D<float>  Ts_in   (fwd_Ts_tensor);
+         DeviceTensor3D<float3> bg_image(bg.fwd_background);
+@@ -349,26 +392,40 @@ void _engine_background_backward_hook(
+         blend_background_backward(
+             rgb_pre, Ts_in, bg_image, overexposure_reg_weight,
+             v_out, v_rgb, v_Ts_scratch_dt, v_bg);
+-
+-        // v_sh_coeffs: zero per-iter, persists past hook for the optim step.
+-        int64_t sh_n = bg.sh_coeffs.size();
+-        float* v_sh_dev = DevicePool::global().acquire<float>(
+-            PoolSlot::EngBgSkyVSh, (size_t)sh_n * 3);
+-        backend::memset_async(v_sh_dev, 0, sh_n * 3 * sizeof(float),
+-                              backend::kDefaultStream);
+-        TorchTensorView v_sh_tv((uint64_t)v_sh_dev, 4, {sh_n, 3LL});
+-
+-        TorchTensorView bg_image_tv = _dt3d_tv(bg.fwd_background);
+-        TorchTensorView v_bg_tv2    = _dt3d_tv(v_bg);
+-        BgShViews vs = _engine_bg_sh_views(C_batch);
+-
+-        render_background_sh_backward(
+-            W, H, engine().camera.model_str,
+-        engine().camera.distortion_str, bg.sh_degree,
+-            vs.viewmats, vs.intrins, vs.dist_coeffs,
+-            vs.sh_coeffs,
+-            bg_image_tv, v_bg_tv2,
+-            v_sh_tv);
++        // Pano is fixed: v_bg is dropped, only the blend's v_Ts flows on.
++        if (bg.mode == EngineBackground::Mode::Pano && bg.sky_alpha_weight > 0.0f &&
++            engine().gt.sky.data_ptr() != nullptr && engine().gt.rgb.data_ptr() != nullptr) {
++            const TorchTensorView sky_tv = _dt3d_tv(engine().gt.sky);
++            const auto& ms = std::get<2>(sky_tv);
++            sky_alpha_backward(W, H, C_batch, (const uint8_t*)engine().gt.sky.data_ptr(),
++                               (int)ms[2], (int)ms[1],
++                               (const float*)engine().gt.rgb.data_ptr(),
++                               (const float*)bg.fwd_background.data_ptr(),
++                               (float*)std::get<0>(v_render_Ts),
++                               bg.sky_alpha_weight / (float)((int64_t)C_batch * H * W),
++                               0.06f, 0.12f);
++        }
++        if (bg.mode == EngineBackground::Mode::Sh) {
++            // v_sh_coeffs: zero per-iter, persists past hook for the optim step.
++            int64_t sh_n = bg.sh_coeffs.size();
++            float* v_sh_dev = DevicePool::global().acquire<float>(
++                PoolSlot::EngBgSkyVSh, (size_t)sh_n * 3);
++            backend::memset_async(v_sh_dev, 0, sh_n * 3 * sizeof(float),
++                                  backend::kDefaultStream);
++            TorchTensorView v_sh_tv((uint64_t)v_sh_dev, 4, {sh_n, 3LL});
++
++            TorchTensorView bg_image_tv = _dt3d_tv(bg.fwd_background);
++            TorchTensorView v_bg_tv2    = _dt3d_tv(v_bg);
++            BgShViews vs = _engine_bg_sh_views(C_batch);
++
++            render_background_sh_backward(
++                W, H, engine().camera.model_str,
++                engine().camera.distortion_str, bg.sh_degree,
++                vs.viewmats, vs.intrins, vs.dist_coeffs,
++                vs.sh_coeffs,
++                bg_image_tv, v_bg_tv2,
++                v_sh_tv);
++        }
+     }
+ 
+     // v_render_Ts += v_Ts_scratch
+@@ -451,7 +508,8 @@ int engine_copy_background_to_host(TorchTensorView out_image) {
+ 
+     auto& cs = engine().color_space;
+ 
+-    if (bg.mode == EngineBackground::Mode::Sh) {
++    if (bg.mode == EngineBackground::Mode::Sh ||
++        bg.mode == EngineBackground::Mode::Pano) {
+         if (bg.fwd_background.data_ptr() == nullptr) return 0;
+ 
+         // When the splat works in a non-sRGB color space, the SH-rendered
+diff --git a/src/engine/EngineLoss.cpp b/src/engine/EngineLoss.cpp
+index ad106814..56c4c84f 100644
+--- a/src/engine/EngineLoss.cpp
++++ b/src/engine/EngineLoss.cpp
+@@ -435,6 +435,92 @@ void engine_backward_from_render_grad(
+ }
+ 
+ 
++void engine_contribution_max(float* acc, int64_t n) {
++    if (std::get<0>(engine().fwd.renders).data_ptr() == nullptr)
++        throw std::runtime_error("engine_contribution_max: forward_3dgs must be called first");
++    engine().grad.quantize_grad = false;
++    _alloc_grad_buffers();
++
++    const int64_t C = engine().camera.num;
++    const int64_t H = engine().camera.height;
++    const int64_t W = engine().camera.width;
++    TorchTensorView v_rgb   = _pool_tv_zero(PoolSlot::EngVRgb,   C, H, W, 3);
++    TorchTensorView v_depth = _pool_tv_zero(PoolSlot::EngVDepth, C, H, W, 1);
++    TorchTensorView v_Ts    = _pool_tv_zero(PoolSlot::EngVTs,    C, H, W, 1);
++    // Weight map of ones: the accumulated score is the bare alpha * T.
++    TorchTensorView ones = _pool_tv(PoolSlot::EngLossMap, C, H, W, 1);
++    static std::vector<float> host_ones;
++    host_ones.assign((size_t)(C * H * W), 1.0f);
++    backend::memcpy_sync((void*)std::get<0>(ones), host_ones.data(), host_ones.size() * sizeof(float),
++                         backend::MemcpyKind::HostToDevice);
++    _engine_raster_proj_backward(v_rgb, v_depth, v_Ts, DeviceTensor3D<float>(ones), DensifyAccumMode::Max);
++
++    const DeviceVector<float>& w = engine().fwd.accum_weight;
++    if (w.data_ptr() == nullptr)
++        throw std::runtime_error("engine_contribution_max: the raster backward kept no weights");
++    const int64_t m = std::min<int64_t>(n, engine().cur_num_splats);
++    static std::vector<float> host;
++    host.resize((size_t)m);
++    backend::memcpy_sync(host.data(), (void*)w.data_ptr(), (size_t)m * sizeof(float),
++                         backend::MemcpyKind::DeviceToHost);
++    for (int64_t i = 0; i < m; i++) acc[i] = std::max(acc[i], host[(size_t)i]);
++}
++
++// The raster backward's own accum slot, which Normal mode leaves unzeroed.
++static float* _bake_normals_sums() {
++    return DevicePool::global().acquire<float>(PoolSlot::RasterBwdAccumWeight,
++                                               (size_t)engine().cur_num_splats * 10);
++}
++
++// vdn: the raster slot holds one call's sums, folded into its own slot.
++static bool _bake_vdn = false;
++
++static float* _bake_vdn_sums() {
++    return DevicePool::global().acquire<float>(PoolSlot::EngBakeNormalSums,
++                                               (size_t)engine().cur_num_splats * 28);
++}
++
++void engine_bake_normals_begin(bool vdn) {
++    _bake_vdn = vdn;
++    // vdn: the fold zeroes what it reads, so the raster slot is cleared once here.
++    backend::memset_sync(_bake_normals_sums(), 0, (size_t)engine().cur_num_splats * 10 * sizeof(float));
++    if (vdn) backend::memset_sync(_bake_vdn_sums(), 0, (size_t)engine().cur_num_splats * 28 * sizeof(float));
++}
++
++void engine_bake_normals_read(float* acc, int64_t n) {
++    const int64_t lanes = _bake_vdn ? 28 : 10;
++    const int64_t m = std::min<int64_t>(n, engine().cur_num_splats) * lanes;
++    backend::memcpy_sync(acc, _bake_vdn ? _bake_vdn_sums() : _bake_normals_sums(),
++                         (size_t)m * sizeof(float), backend::MemcpyKind::DeviceToHost);
++}
++
++void engine_bake_normals_add(const float* map, const float* cam_center) {
++    if (_bake_vdn && !cam_center)
++        throw std::runtime_error("engine_bake_normals_add: the view-dependent sums need the camera center");
++    if (std::get<0>(engine().fwd.renders).data_ptr() == nullptr)
++        throw std::runtime_error("engine_bake_normals_add: forward_3dgs must be called first");
++    engine().grad.quantize_grad = false;
++    _alloc_grad_buffers();
++
++    const int64_t C = engine().camera.num;
++    const int64_t H = engine().camera.height;
++    const int64_t W = engine().camera.width;
++    TorchTensorView v_rgb   = _pool_tv_zero(PoolSlot::EngVRgb,   C, H, W, 3);
++    TorchTensorView v_depth = _pool_tv_zero(PoolSlot::EngVDepth, C, H, W, 1);
++    TorchTensorView v_Ts    = _pool_tv_zero(PoolSlot::EngVTs,    C, H, W, 1);
++    // Four floats per pixel viewed as a 1-channel W*4 image: the kernel reads float4s.
++    TorchTensorView m4 = _pool_tv(PoolSlot::EngLossMap, C, H, W * 4, 1);
++    backend::memcpy_sync((void*)std::get<0>(m4), map, (size_t)(C * H * W * 4) * sizeof(float),
++                         backend::MemcpyKind::HostToDevice);
++    _engine_raster_proj_backward(v_rgb, v_depth, v_Ts, DeviceTensor3D<float>(m4), DensifyAccumMode::Normal);
++    if (engine().fwd.accum_weight.data_ptr() != _bake_normals_sums())
++        throw std::runtime_error("engine_bake_normals_add: the raster backward summed into another buffer");
++    if (_bake_vdn)
++        bake_normals_vdn_fold(_bake_normals_sums(), _bake_vdn_sums(),
++                              (const float*)engine().world.means.data_ptr(), engine().cur_num_splats, cam_center);
++}
++
++
+ // loss_scale_min_pixels > 0 overrides num_loss_scales so the smallest image
+ // dimension halves down toward (not below) that count -- 2000 makes min dim
+ // 1999 one scale, 2000 two, 8000 four. Per step, so mixed resolutions adapt.
+diff --git a/src/engine/EngineSetup.cpp b/src/engine/EngineSetup.cpp
+index 3a1272c2..828f0e3f 100644
+--- a/src/engine/EngineSetup.cpp
++++ b/src/engine/EngineSetup.cpp
+@@ -6,6 +6,7 @@
+ #include "engine/EngineState.h"
+ 
+ #include <stdexcept>
++#include <vector>
+ 
+ 
+ void set_data_3dgs(
+@@ -110,6 +111,8 @@ void set_camera_params(
+     engine().camera.dist_coeffs = _hv_to_dt2d<float>(PoolSlot::CamDistCoeffs, dist_coeffs);
+ }
+ 
++void engine_set_mask_has_sky(bool on) { engine().gt.mask_has_sky = on; }
++
+ 
+ void set_training_data(
+     TorchTensorView gt_rgb,
+@@ -123,7 +126,23 @@ void set_training_data(
+     engine().gt.normal = _hv_to_dt3d_gt<float3>(gt_normal, PoolSlot::GtNormal, "normal");
+     // gt_alpha: small bool/uint8 buffer (the external mask). No conversion;
+     // the slang kernel reads bool per pixel. Drives engine().gt.has_mask.
+-    engine().gt.alpha  = _hv_to_dt3d<bool>(PoolSlot::GtAlpha, gt_alpha);
++    if (engine().gt.mask_has_sky && std::get<0>(gt_alpha) != 0 &&
++        !_is_device_ptr((void*)std::get<0>(gt_alpha))) {
++        // The mask bytes are sky codes: keep them, and hand the loss a 0/1
++        // mask without the sky, whose colour the panorama owns.
++        const size_t n = (size_t)std::get<2>(gt_alpha)[0] * std::get<2>(gt_alpha)[1] *
++                         std::get<2>(gt_alpha)[2];
++        static std::vector<uint8_t> bin;
++        const uint8_t* codes = (const uint8_t*)std::get<0>(gt_alpha);
++        bin.resize(n);
++        for (size_t i = 0; i < n; i++) bin[i] = codes[i] == 1 || codes[i] == 2;
++        engine().gt.sky = _hv_to_dt3d<bool>(PoolSlot::GtSky, gt_alpha);
++        TorchTensorView bv((uint64_t)bin.data(), 1, std::get<2>(gt_alpha));
++        engine().gt.alpha = _hv_to_dt3d<bool>(PoolSlot::GtAlpha, bv);
++    } else {
++        engine().gt.sky   = DeviceTensor3D<bool>();
++        engine().gt.alpha = _hv_to_dt3d<bool>(PoolSlot::GtAlpha, gt_alpha);
++    }
+     engine().gt.has_gt    = (std::get<0>(gt_rgb) != 0);
+     engine().gt.has_mask  = (std::get<0>(gt_alpha) != 0);
+ 
+diff --git a/src/engine/EngineSetupWarped.cpp b/src/engine/EngineSetupWarped.cpp
+index 8f61cbfb..8134605c 100644
+--- a/src/engine/EngineSetupWarped.cpp
++++ b/src/engine/EngineSetupWarped.cpp
+@@ -119,6 +119,7 @@ void set_training_data_warped(
+     // that supplies neither leaves the loss kernels seeing "no GT".
+     engine().gt.depth  = DeviceTensor3D<float>();
+     engine().gt.normal = DeviceTensor3D<float3>();
++    engine().gt.sky    = DeviceTensor3D<bool>();
+ 
+     if (std::get<0>(gt_rgb) == 0) {
+         engine().gt.has_gt = false;
+@@ -224,16 +225,30 @@ void set_training_data_warped(
+                 d_src_models, d_src_params,
+                 (const uint8_t*)d_mask_in, B_in, mask_in_H, mask_in_W,
+                 d_mask_out, out_H, out_W, in_H, in_W);
+-        } else if (cm == CameraModelType::EQUIRECTANGULAR) {
+-            launch_warp_mask_equi(
+-                (const uint8_t*)d_mask_in, B_in, mask_in_H, mask_in_W,
+-                d_mask_out, K, out_H, out_W, d_post_intrins, d_axes);
+         } else {
+-            launch_warp_mask_wide(
+-                input_model_name, input_distortion, d_intrins, d_dist,
+-                d_src_models, d_src_params,
+-                (const uint8_t*)d_mask_in, B_in, mask_in_H, mask_in_W,
+-                d_mask_out, K, out_H, out_W, d_post_intrins, d_axes);
++            // Sky codes ride in the mask bytes: warp them once as values,
++            // then again as the 0/1 mask everything else reads, sky left out.
++            const bool sky = engine().gt.mask_has_sky;
++            uint8_t* d_sky_out = sky ? DevicePool::global().acquire<uint8_t>(
++                PoolSlot::GtSky, (size_t)B_post * out_H * out_W) : nullptr;
++            for (int pass = sky ? 0 : 1; pass < 2; pass++) {
++                uint8_t* out = pass == 0 ? d_sky_out : d_mask_out;
++                const int mode = pass == 0 ? 1 : sky ? 2 : 0;
++                if (cm == CameraModelType::EQUIRECTANGULAR)
++                    launch_warp_mask_equi(
++                        (const uint8_t*)d_mask_in, B_in, mask_in_H, mask_in_W,
++                        out, K, out_H, out_W, d_post_intrins, d_axes, mode);
++                else
++                    launch_warp_mask_wide(
++                        input_model_name, input_distortion, d_intrins, d_dist,
++                        d_src_models, d_src_params,
++                        (const uint8_t*)d_mask_in, B_in, mask_in_H, mask_in_W,
++                        out, K, out_H, out_W, d_post_intrins, d_axes, mode);
++            }
++            if (sky)
++                engine().gt.sky = DeviceTensor3D<bool>(TorchTensorView(
++                    (uint64_t)d_sky_out, 1,
++                    {(int64_t)B_post, (int64_t)out_H, (int64_t)out_W, 1LL}));
+         }
+         TorchTensorView dv((uint64_t)d_mask_out, 1,
+                            {(int64_t)B_post, (int64_t)out_H, (int64_t)out_W, 1LL});
+diff --git a/src/engine/EngineState.h b/src/engine/EngineState.h
+index 615470be..2688b0e0 100644
+--- a/src/engine/EngineState.h
++++ b/src/engine/EngineState.h
+@@ -169,8 +169,12 @@ struct GTData {
+     DeviceTensor3D<float>  depth;
+     DeviceTensor3D<float3> normal;
+     DeviceTensor3D<bool>   alpha;
++    // Sky code per pixel (0 ignore, 1 scene, 2 band, 3 sky), at alpha's shape.
++    // Set while mask_has_sky: the mask bytes then carry these codes.
++    DeviceTensor3D<bool>   sky;
+     bool has_gt   = false;
+     bool has_mask = false;
++    bool mask_has_sky = false;
+ };
+ 
+ // Splat parameter gradients (pool-backed, zeroed each backward).
+@@ -378,7 +382,7 @@ struct BilagridNormal {
+ // SH(world ray dir) + DC color, and carries the only persistent state here.
+ struct EngineBackground {
+     enum class Mode { None = 0, Noise = 1, Sh = 2, Pseudorandom = 3,
+-                      Color = 4, Random = 5 };
++                      Color = 4, Random = 5, Pano = 6 };
+     Mode mode    = Mode::None;
+     bool enabled = false;
+ 
+@@ -403,6 +407,13 @@ struct EngineBackground {
+     DeviceVector<float3> sh_g1, sh_g2;
+     bool sh_optim_initialized = false;
+ 
++    // Pano mode: RGBA8 equirect, then a [256] display->working lut and the
++    // panorama's forward/right/up (background_pano.slang).
++    DeviceVector<uint32_t> pano_texels;
++    DeviceVector<float>    pano_lut_basis;
++    int pano_w = 0, pano_h = 0;
++    float sky_alpha_weight = 0.0f;  // > 0: gt.sky's sky and band go transparent
++
+     // Per-iter, resized each forward. fwd_pre_blend_rgb is kept in BOTH modes
+     // (the backward reads it); fwd_background is the skybox image (Sh mode).
+     DeviceTensor3D<float3> fwd_pre_blend_rgb;
+diff --git a/src/engine/EngineTrainStep.cpp b/src/engine/EngineTrainStep.cpp
+index 71a405c4..07befcdb 100644
+--- a/src/engine/EngineTrainStep.cpp
++++ b/src/engine/EngineTrainStep.cpp
+@@ -112,8 +112,8 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
+         cfg.loss.weights[(int)LossWeightIndex::DepthDistReg],
+         cfg.loss.weights[(int)LossWeightIndex::NormalDistReg]);
+     // A tile the mask excludes entirely is read by no term of the loss, so it
+-    // is left out of the intersections; alpha supervision is the one term that
+-    // reads a masked pixel (docs/datasets.md, "Skipping masked tiles").
++    // is left out of the intersections; alpha supervision and the sky alpha
++    // loss read masked pixels (docs/datasets.md, "Skipping masked tiles").
+ 
+     // SS_NO_TILE_SKIP=1 renders every tile, to measure what the skip buys.
+     static const bool no_tile_skip = [] {
+@@ -121,6 +121,7 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
+         return v && *v && v[0] != '0';
+     }();
+     const bool alpha_reads_masked = no_tile_skip ||
++        engine().gt.sky.data_ptr() != nullptr ||
+         cfg.loss.weights[(int)LossWeightIndex::AlphaSup] != 0.0f ||
+         cfg.loss.weights[(int)LossWeightIndex::AlphaSupUnder] != 0.0f;
+     if (engine().gt.has_mask && engine().gt.alpha.data_ptr() != nullptr &&
+diff --git a/src/i18n/catalog/Cli.h b/src/i18n/catalog/Cli.h
+index b5048340..a3235e33 100644
+--- a/src/i18n/catalog/Cli.h
++++ b/src/i18n/catalog/Cli.h
+@@ -174,6 +174,21 @@ SS_MSG(tool_encode,
+     RU("закодировать необработанные кадры RGB в видео на GPU"),
+     TR("ham RGB karelerini GPU üzerinde videoya kodlamak"));
+ 
++SS_MSG(tool_render,
++    EN("render a trained model from a dataset's cameras"),
++    JA("学習済みモデルをデータセットのカメラから描画する"),
++    ZH_HANS("从数据集的相机渲染训练好的模型"),
++    ZH_HANT("從資料集的相機算繪訓練好的模型"),
++    KO("학습이 끝난 모델을 데이터셋 카메라 시점으로 렌더"),
++    DE("ein trainiertes Modell aus den Kameras eines Datensatzes rendern"),
++    FR("rendre un modèle entraîné depuis les caméras d'un jeu de données"),
++    ES("renderizar un modelo entrenado desde las cámaras de un conjunto de datos"),
++    PT("renderizar um modelo treinado a partir das câmeras de um conjunto de dados"),
++    IT("renderizzare un modello addestrato dalle fotocamere di un dataset"),
++    NL("een getraind model renderen vanuit de camera's van een dataset"),
++    RU("отрисовать обученную модель с камер набора данных"),
++    TR("eğitilmiş bir modeli bir veri kümesinin kameralarından işlemek"));
++
+ SS_MSG(tool_mesh,
+     EN("extract a mesh from a trained model"),
+     JA("学習済みモデルからメッシュを取り出す"),
+@@ -557,31 +572,31 @@ SS_MSG(resume_target,
+     RU("Продолжение с: {0}"),
+     TR("Şuradan devam ediliyor: {0}"));
+ SS_MSG(viewer_at,
+-    EN("Viewer at http://0.0.0.0:{0}/ (forward the port for remote boxes: "
++    EN("Viewer at http://127.0.0.1:{0}/ (forward the port for remote boxes: "
+        "ssh -L {1}:localhost:{2} <host>)"),
+-    JA("ビューアは http://0.0.0.0:{0}/ です（リモートのマシンならポートを転送"
++    JA("ビューアは http://127.0.0.1:{0}/ です（リモートのマシンならポートを転送"
+        "してください: ssh -L {1}:localhost:{2} <host>）"),
+-    ZH_HANS("查看器在 http://0.0.0.0:{0}/（远程机器请转发端口："
++    ZH_HANS("查看器在 http://127.0.0.1:{0}/（远程机器请转发端口："
+             "ssh -L {1}:localhost:{2} <host>）"),
+-    ZH_HANT("檢視器在 http://0.0.0.0:{0}/（遠端機器請轉送連接埠："
++    ZH_HANT("檢視器在 http://127.0.0.1:{0}/（遠端機器請轉送連接埠："
+             "ssh -L {1}:localhost:{2} <host>）"),
+-    KO("뷰어 주소는 http://0.0.0.0:{0}/ 입니다(원격 장비라면 포트를 전달하세요: "
++    KO("뷰어 주소는 http://127.0.0.1:{0}/ 입니다(원격 장비라면 포트를 전달하세요: "
+        "ssh -L {1}:localhost:{2} <host>)"),
+-    DE("Betrachter unter http://0.0.0.0:{0}/ (bei entfernten Rechnern den Port "
++    DE("Betrachter unter http://127.0.0.1:{0}/ (bei entfernten Rechnern den Port "
+        "weiterleiten: ssh -L {1}:localhost:{2} <host>)"),
+-    FR("Visionneuse sur http://0.0.0.0:{0}/ (sur une machine distante, "
++    FR("Visionneuse sur http://127.0.0.1:{0}/ (sur une machine distante, "
+        "rediriger le port : ssh -L {1}:localhost:{2} <host>)"),
+-    ES("Visor en http://0.0.0.0:{0}/ (en máquinas remotas, redirige el puerto: "
++    ES("Visor en http://127.0.0.1:{0}/ (en máquinas remotas, redirige el puerto: "
+        "ssh -L {1}:localhost:{2} <host>)"),
+-    PT("Visualizador em http://0.0.0.0:{0}/ (em máquinas remotas, encaminhe a "
++    PT("Visualizador em http://127.0.0.1:{0}/ (em máquinas remotas, encaminhe a "
+        "porta: ssh -L {1}:localhost:{2} <host>)"),
+-    IT("Visualizzatore su http://0.0.0.0:{0}/ (su macchine remote inoltra la "
++    IT("Visualizzatore su http://127.0.0.1:{0}/ (su macchine remote inoltra la "
+        "porta: ssh -L {1}:localhost:{2} <host>)"),
+-    NL("Viewer op http://0.0.0.0:{0}/ (op machines op afstand: stuur de poort "
++    NL("Viewer op http://127.0.0.1:{0}/ (op machines op afstand: stuur de poort "
+        "door met ssh -L {1}:localhost:{2} <host>)"),
+-    RU("Просмотр по адресу http://0.0.0.0:{0}/ (для удалённых машин пробросьте "
++    RU("Просмотр по адресу http://127.0.0.1:{0}/ (для удалённых машин пробросьте "
+        "порт: ssh -L {1}:localhost:{2} <host>)"),
+-    TR("Görüntüleyici http://0.0.0.0:{0}/ adresinde (uzak makinelerde bağlantı "
++    TR("Görüntüleyici http://127.0.0.1:{0}/ adresinde (uzak makinelerde bağlantı "
+        "noktasını yönlendirin: ssh -L {1}:localhost:{2} <host>)"));
+ // {0} and {2} are already padded to a fixed width by the caller, so the
+ // numbers stay in a column while the words around them change length.
+diff --git a/src/i18n/catalog/SamHelp.h b/src/i18n/catalog/SamHelp.h
+index b7251aa0..b766211e 100644
+--- a/src/i18n/catalog/SamHelp.h
++++ b/src/i18n/catalog/SamHelp.h
+@@ -867,6 +867,73 @@ SS_MSG(xh_max_frames,
+     RU("остановиться, записав n кадров"),
+     TR("n kare yazdıktan sonra dur"));
+ 
++SS_MSG(xh_start,
++    EN("write nothing before t: seconds (100), m:ss (1:40) or a source frame (#2398). "
++       "Frames are the ones a whole-file run picks"),
++    JA("t より前は書き出しません: 秒（100）、m:ss（1:40）、元のフレーム番号（#2398）。"
++       "選ばれるフレームはファイル全体を処理したときと同じです"),
++    ZH_HANS("t 之前不写出：秒（100）、m:ss（1:40）或源帧号（#2398）。所选帧与处理整个文件时相同"),
++    ZH_HANT("t 之前不寫出：秒（100）、m:ss（1:40）或來源影格編號（#2398）。所選影格與處理整個檔案時相同"),
++    KO("t 앞은 쓰지 않습니다: 초(100), m:ss(1:40), 원본 프레임 번호(#2398). "
++       "고르는 프레임은 파일 전체를 돌릴 때와 같습니다"),
++    DE("vor t nichts schreiben: Sekunden (100), m:ss (1:40) oder ein Quellbild (#2398). "
++       "Gewählt werden dieselben Bilder wie bei der ganzen Datei"),
++    FR("ne rien écrire avant t : secondes (100), m:ss (1:40) ou une image source (#2398). "
++       "Les images retenues sont celles du fichier entier"),
++    ES("no escribir nada antes de t: segundos (100), m:ss (1:40) o un fotograma de origen "
++       "(#2398). Se eligen los mismos que con el archivo entero"),
++    PT("não escrever nada antes de t: segundos (100), m:ss (1:40) ou um quadro de origem "
++       "(#2398). São escolhidos os mesmos que com o ficheiro inteiro"),
++    IT("non scrivere nulla prima di t: secondi (100), m:ss (1:40) o un fotogramma sorgente "
++       "(#2398). Si scelgono gli stessi del file intero"),
++    NL("niets schrijven vóór t: seconden (100), m:ss (1:40) of een bronbeeld (#2398). "
++       "Gekozen worden dezelfde beelden als bij het hele bestand"),
++    RU("ничего не записывать до t: секунды (100), м:сс (1:40) или исходный кадр (#2398). "
++       "Выбираются те же кадры, что и для всего файла"),
++    TR("t'den önce hiçbir şey yazma: saniye (100), d:ss (1:40) ya da kaynak kare (#2398). "
++       "Seçilen kareler tüm dosyadakilerle aynıdır"));
++
++SS_MSG(xh_end,
++    EN("write nothing after t (t itself included); same forms as --start"),
++    JA("t より後は書き出しません（t は含む）。書き方は --start と同じです"),
++    ZH_HANS("t 之后不写出（含 t）；写法同 --start"),
++    ZH_HANT("t 之後不寫出（含 t）；寫法同 --start"),
++    KO("t 뒤는 쓰지 않습니다(t는 포함). 쓰는 법은 --start와 같습니다"),
++    DE("nach t nichts schreiben (t eingeschlossen); Schreibweise wie --start"),
++    FR("ne rien écrire après t (t compris) ; mêmes formes que --start"),
++    ES("no escribir nada después de t (t incluido); mismas formas que --start"),
++    PT("não escrever nada depois de t (t incluído); mesmas formas que --start"),
++    IT("non scrivere nulla dopo t (t compreso); stesse forme di --start"),
++    NL("niets schrijven na t (t inbegrepen); zelfde vormen als --start"),
++    RU("ничего не записывать после t (t включительно); формы те же, что у --start"),
++    TR("t'den sonra hiçbir şey yazma (t dahil); --start ile aynı biçimler"));
++
++SS_MSG(xh_range,
++    EN("one more span to write, as start-end (1:40-2:50); repeat it for several, "
++       "overlaps are written once"),
++    JA("書き出す区間を 1 つ追加します。始め-終わり（1:40-2:50）。繰り返せば複数、"
++       "重なりは 1 回だけ書きます"),
++    ZH_HANS("再加一个写出区间，写作 起-止（1:40-2:50）；可重复给多个，重叠部分只写一次"),
++    ZH_HANT("再加一個寫出區間，寫作 起-迄（1:40-2:50）；可重複給多個，重疊部分只寫一次"),
++    KO("쓸 구간을 하나 더합니다. 시작-끝(1:40-2:50). 여러 번 주면 여러 구간, "
++       "겹치는 부분은 한 번만 씁니다"),
++    DE("ein weiterer Abschnitt zum Schreiben, als Anfang-Ende (1:40-2:50); mehrfach "
++       "angeben für mehrere, Überlappungen werden einmal geschrieben"),
++    FR("une plage de plus à écrire, en début-fin (1:40-2:50) ; à répéter pour plusieurs, "
++       "les chevauchements sont écrits une fois"),
++    ES("un tramo más que escribir, como inicio-fin (1:40-2:50); repítelo para varios, "
++       "los solapes se escriben una vez"),
++    PT("mais um troço a escrever, como início-fim (1:40-2:50); repita para vários, "
++       "as sobreposições são escritas uma vez"),
++    IT("un altro tratto da scrivere, come inizio-fine (1:40-2:50); ripeterlo per più "
++       "tratti, le sovrapposizioni si scrivono una volta"),
++    NL("nog een stuk om te schrijven, als begin-eind (1:40-2:50); herhaal voor meer, "
++       "overlap wordt één keer geschreven"),
++    RU("ещё один отрезок для записи, как начало-конец (1:40-2:50); повторите для "
++       "нескольких, перекрытия записываются один раз"),
++    TR("yazılacak bir aralık daha, başlangıç-bitiş (1:40-2:50); birden çok için tekrarla, "
++       "çakışan kısımlar bir kez yazılır"));
++
+ SS_MSG(xh_quality,
+     EN("JPEG quality; outside that range writes PNG (default 95)"),
+     JA("JPEG の品質。範囲外の値では PNG を書き出します（既定 95）"),
+diff --git a/src/i18n/catalog/TrainFields.h b/src/i18n/catalog/TrainFields.h
+index 962a0214..633e03e8 100644
+--- a/src/i18n/catalog/TrainFields.h
++++ b/src/i18n/catalog/TrainFields.h
+@@ -2759,6 +2759,31 @@ SS_MSG(background_sh_degree_help,
+        "gökyüzünü ve uzak manzarayı daha ince yakalar. Yalnızca `sh` arka planıyla "
+        "kullanılır."));
+ 
++SS_MSG_EN(sky_pano, "Sky panorama");
++SS_MSG_EN(sky_pano_help,
++    "An equirectangular sky image to show behind the splats, never trained. "
++    "Its orientation comes from `<image>.json`: `up` and `forward` in the "
++    "dataset's world frame (longitude 0 looks along `forward`). Setting it "
++    "selects the `pano` background.");
++SS_MSG_EN(sky_mask_dir, "Sky mask folder");
++SS_MSG_EN(sky_mask_dir_help,
++    "Subfolder of sky masks, white = sky, named like the images. Read only "
++    "with the `pano` background: sky pixels then lose their colour loss and "
++    "their splats are pushed transparent, and an edge band around the sky "
++    "is made transparent where the photo matches the panorama.");
++SS_MSG_EN(sky_erode, "Sky erode");
++SS_MSG_EN(sky_erode_help,
++    "Pixels the sky mask shrinks by before it counts as sky, so tree tops "
++    "along an imprecise border are not forced transparent.");
++SS_MSG_EN(sky_band, "Sky edge band");
++SS_MSG_EN(sky_band_help,
++    "Width in pixels of the edge band outside the eroded sky. 0 = no band.");
++SS_MSG_EN(sky_alpha_weight, "Sky transparency weight");
++SS_MSG_EN(sky_alpha_weight_help,
++    "How hard the splats in front of the sky (and of the edge band where the "
++    "photo matches the panorama) are pushed transparent. 0 still leaves the "
++    "sky out of the colour loss.");
++
+ SS_MSG(background_noise_warmup,
+     EN("Background noise warm-up"), JA("背景ノイズの立ち上がり"),
+     ZH_HANS("背景噪声预热"), ZH_HANT("背景雜訊預熱"),
+diff --git a/src/kernels/background/BackgroundPano.h b/src/kernels/background/BackgroundPano.h
+new file mode 100644
+index 00000000..348c8452
+--- /dev/null
++++ b/src/kernels/background/BackgroundPano.h
+@@ -0,0 +1,41 @@
++#pragma once
++// Vulkan only (backend/vulkan/kernels/BackgroundPano.cpp); the CUDA backend
++// has no implementation, so a CUDA build cannot use background_mode = pano.
++
++#include "core/Tensor.h"
++
++#include "backend/api/BackendTypes.h"
++#include <cstdint>
++#include <string>
++
++void render_background_pano_forward(
++    int w,
++    int h,
++    std::string camera_model,
++    std::string distortion,
++    TorchTensorView viewmats,      // [B, 4, 4] row-major world->camera
++    TorchTensorView intrins,       // [B, 4]
++    TorchTensorView dist_coeffs,   // [B, 8]; null/empty -> zeros
++    const uint32_t* texels,        // device [ph, pw] RGBA8
++    const float* lut_basis,        // device [256 + 9]
++    int pw,
++    int ph,
++    TorchTensorView out_color      // [B, H, W, 3] pre-allocated
++);
++
++// Sky alpha loss backward (shaders/sky_alpha.slang): adds -scale * k to v_Ts
++// per pixel, k = 1 on sky, the photo-vs-panorama ramp on the edge band.
++void sky_alpha_backward(
++    int w,
++    int h,
++    int b,
++    const uint8_t* codes,          // device [b, hm, wm] sky codes
++    int wm,
++    int hm,
++    const float* ref_rgb,          // device [b, h, w, 3]
++    const float* bg_rgb,           // device [b, h, w, 3]
++    float* v_Ts,                   // device [b, h, w]
++    float scale,
++    float lo,
++    float hi
++);
+diff --git a/src/kernels/pixelwise/ImageWarp.cu b/src/kernels/pixelwise/ImageWarp.cu
+index 37eceeab..19c03462 100644
+--- a/src/kernels/pixelwise/ImageWarp.cu
++++ b/src/kernels/pixelwise/ImageWarp.cu
+@@ -291,8 +291,10 @@ void launch_warp_mask_wide(
+     int B, int Hin, int Win,
+     uint8_t* d_byte_out, int K, int Hout, int Wout,
+     const float* d_post_intrins,
+-    const float* d_axes)
++    const float* d_axes,
++    int value_mode)
+ {
++    (void)value_mode;  // sky codes are Vulkan only
+     TensorView<uint8_t, 4> in_v;
+     in_v.data = const_cast<uint8_t*>(d_byte_mask);
+     in_v.shape[0] = B; in_v.shape[1] = Hin; in_v.shape[2] = Win; in_v.shape[3] = 1;
+@@ -323,8 +325,10 @@ void launch_warp_mask_equi(
+     int B, int Hin, int Win,
+     uint8_t* d_byte_out, int K, int Hout, int Wout,
+     const float* d_post_intrins,
+-    const float* d_axes)
++    const float* d_axes,
++    int value_mode)
+ {
++    (void)value_mode;  // sky codes are Vulkan only
+     TensorView<uint8_t, 4> in_v;
+     in_v.data = const_cast<uint8_t*>(d_byte_mask);
+     in_v.shape[0] = B; in_v.shape[1] = Hin; in_v.shape[2] = Win; in_v.shape[3] = 1;
+diff --git a/src/kernels/pixelwise/PixelWise.cuh b/src/kernels/pixelwise/PixelWise.cuh
+index c2f54369..79caf7a9 100644
+--- a/src/kernels/pixelwise/PixelWise.cuh
++++ b/src/kernels/pixelwise/PixelWise.cuh
+@@ -459,7 +459,8 @@ void launch_warp_mask_wide(
+     int B, int Hin, int Win,
+     uint8_t* d_byte_out, int K, int Hout, int Wout,
+     const float* d_post_intrins,
+-    const float* d_axes);
++    const float* d_axes,
++    int value_mode);
+ 
+ 
+ void launch_warp_mask_equi(
+@@ -467,7 +468,8 @@ void launch_warp_mask_equi(
+     int B, int Hin, int Win,
+     uint8_t* d_byte_out, int K, int Hout, int Wout,
+     const float* d_post_intrins,
+-    const float* d_axes);
++    const float* d_axes,
++    int value_mode);
+ 
+ 
+ void launch_redistort_byte_to_float(
+diff --git a/src/kernels/raster/RasterizationBwd.cu b/src/kernels/raster/RasterizationBwd.cu
+index ec0a7e1c..8bc9699a 100644
+--- a/src/kernels/raster/RasterizationBwd.cu
++++ b/src/kernels/raster/RasterizationBwd.cu
+@@ -301,3 +301,11 @@ std::tuple<
+     );
+ }
+ 
++
++// render --bake-normals view-dependent lanes: adds one call's [n, 10] sums
++// `view` into the run's [n, 28] `sums` with d = unit(mean - center).
++/*[AutoHeaderGeneratorExport]*/
++void bake_normals_vdn_fold(const float* view, float* sums, const float* means,
++                           int64_t n, const float* center) {
++    throw std::runtime_error("bake_normals_vdn_fold: Vulkan backend only");
++}
+diff --git a/src/kernels/raster/RasterizationBwd.cuh b/src/kernels/raster/RasterizationBwd.cuh
+index 3758a3f8..7ac622e0 100644
+--- a/src/kernels/raster/RasterizationBwd.cuh
++++ b/src/kernels/raster/RasterizationBwd.cuh
+@@ -47,3 +47,7 @@ std::tuple<
+     std::optional<std::vector<DeviceTensorFloatND>> v_splats_w,
+     std::optional<std::vector<DeviceTensorFloatND>> v_splats_s
+ );
++
++
++void bake_normals_vdn_fold(const float* view, float* sums, const float* means,
++                           int64_t n, const float* center);
+diff --git a/src/primitives/Primitive.cuh b/src/primitives/Primitive.cuh
+index 9b7ca222..6fad42b1 100644
+--- a/src/primitives/Primitive.cuh
++++ b/src/primitives/Primitive.cuh
+@@ -32,14 +32,14 @@ constexpr bool dist_has_normal(DistortionType t)
+     { return t == DistortionType::DN || t == DistortionType::RGB_DN; }
+ 
+ // How the error map reduces to one score per splat (DensifyConfig::accum_mode).
+-// Avg's buffer is 2N planar -- numerator then denominator -- divided in place
+-// once every camera has landed.
++// Avg: 2N planar, numerator then denominator, divided once every camera landed.
++// Normal (Vulkan only): N x 10 interleaved, summed across calls (engine_bake_normals_*).
+ enum class DensifyAccumMode : int {
+-    None = 0, Max = 1, Sum = 2, Avg = 3
++    None = 0, Max = 1, Sum = 2, Avg = 3, Normal = 4
+ };
+ constexpr bool accum_any(DensifyAccumMode m) { return m != DensifyAccumMode::None; }
+ constexpr int accum_lanes(DensifyAccumMode m)
+-    { return m == DensifyAccumMode::Avg ? 2 : 1; }
++    { return m == DensifyAccumMode::Avg ? 2 : m == DensifyAccumMode::Normal ? 10 : 1; }
+ 
+ // Depth distortion operates on log depth (ln z). This floor keeps the log/exp
+ // and the 1/z gradient chain finite for non-positive depths (the eval3d path

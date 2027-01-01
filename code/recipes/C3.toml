@@ -1,0 +1,16 @@
+# C3: both. Sky points and points under the ground dropped, depth points added, sky background in training.
+base = "common.toml"
+name = "C3"
+title = "sky background + depth starting points"
+
+[sky_points]
+on = true
+
+[ground_points]
+on = true
+
+[sky_pano]
+on = true
+
+[seed]
+on = true

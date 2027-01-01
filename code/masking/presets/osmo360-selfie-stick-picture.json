@@ -1,0 +1,47 @@
+{
+  "name": "osmo360-selfie-stick-picture",
+  "title": "OSMO 360 dual fisheye, selfie stick from a fixed picture (the paper's masks, masking tool v0.7.14)",
+  "description": "The preset the paper's 0015 and 0022 masks were made with (masking tool v0.7.14, 2026-11-13): people from SAM 3 'person' (+ bag, cane, handcart touching), the selfie stick from a fixed picture of cam0 (presets/osmo360-cam0.png, black = masked), the lens circle; no sky step. The picture covers only the angle it was drawn at; osmo360-selfie-stick (built in) finds the stick at any angle instead. Run from this folder: the picture path is relative to it.",
+  "checked_on": [
+    "0022 cam0 94 frames (people, stable v0.6.0 = SAM3 + keyframes 10 + union, attach bag; cane; handcart): the same masks as p142 (cane finds only the pole, handcart nothing): missed 0.04 %, IoU 0.934, 3.5 s a frame; 0015 cart stretch 46 frames: the pulled cart touched a person in 19 frames (cam0 11, cam1 8 in a row, 2 fps), attach masks it there (measured as steady in v0.4-p145; steady taken out, not run again, v0.4-p147)",
+    "0022 cam0 94 frames (people): IoU 0.943, lowest 0.875, missed 0.3 % against the scene's hand-checked masks (v0.4-p65)",
+    "0022 cam0 / cam1 (lens): radius 105.3 / 105.7 %, 16-frame circles steady to 0.13 % (v0.4-p64)",
+    "0022 (lens rim): detail and SIFT points fall past 0.95 of the circle; with 2 % the SfM split in 2-4 models, the band masked 188/188 (v0.4-p127: margin 5 %)",
+    "0022 (lens rim): a fixed circle, 95 % of the inscribed one, centred (0.90 of the found image circle: the lens's distorted rim left out): the batch tool's Spirula dev SfM 188/188 twice; the 2 % margin 106/188 (v0.4-p129, user to inspect)",
+    "0022 (lens overlap): the 5 % circle keeps about 201 degrees a lens, the lenses overlapping about 22 (lowest 19); rim95 about 185, overlapping about 5.6 (lowest 4.4), too little to stitch: masks/ back to the found circle 5 % in, rim95 as the SfM circle in masks_sfm/ (v0.4-p130)",
+    "0022 (lens, training): Spirula's auto mask circle, fixed: radius 98.0 %, centre +0.34 / -3.16 % (61 px up), both cameras, refitted to its mask edge (residual 0.3-2 px); its SfM 186/188; about 184-213 degrees a lens, the lenses overlapping about 15 (lowest 5, where it is off centre) (v0.4-p131, user's choice)",
+    "0022 cam0 94 frames (people, union): SAM3 on every frame + SAM2 propagation from every 10th added on top: missed 0.04 % (every frame alone 0.27 %, keyframes 10 alone 0.08 %), extra 7.1 % (5.85), IoU 0.934, 3.5 s a frame (3.07); a pole hidden by a hand (00023) and a propagation miss (00645) both filled (v0.4-p142)",
+    "0022 sky truth 12 crops (sky, By Color = the app's \"sky 8 colors + bright 205\"): the model and edges alone 12.8 % extra; By Color + tree tips + SAM2 finish 0.93 % extra, 0.34 % missed (v0.4-p111); auto rules picked from the data (the default) 1.00 % extra, 0.91 % missed, F@2 0.920; 0015 blue sky along the tree line no longer lost, looked at only (v0.4-p167). SAM2 needs about 0.6 GB on the GPU, auto rules about 2 min of CPU a dataset (v0.4-p169); SAM2 trim + bluish floaters filled (the default): 0.94 % extra, 0.81 % missed, F@2 0.930 -> 0.933, 0.5 s more a frame on the CPU (v0.4-p181). SAM3 \"sky\" shrunk 32 px adds nothing more on 0022 (same numbers): off, an option to turn on with remove_labels where buildings take sky (user 10-13; p180 had it on). By Color twice (the second band 60 px from the first result's edge), tree tips off: 1.11 % extra, 0.72 % missed, F@2 0.929; the leaf tips past the first band out (v0.4-p192)"
+  ],
+  "person": {
+    "labels": [
+      "person"
+    ],
+    "attach": [
+      "bag",
+      "cane",
+      "handcart"
+    ],
+    "threshold": 0.4,
+    "touch": 16,
+    "grow": 2,
+    "max_side": 1024,
+    "keyframes": 10,
+    "union": true,
+    "fixed": [],
+    "fixed_image": {
+      "cam0": "presets/osmo360-cam0.png"
+    }
+  },
+  "lens": {
+    "radius": 98.0,
+    "cx": 0.34,
+    "cy": -3.16,
+    "margin": 0.0,
+    "samples": 16,
+    "sfm_radius": 95.0,
+    "sfm_cx": 0.0,
+    "sfm_cy": 0.0
+  },
+  "sky": null
+}

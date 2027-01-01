@@ -1,0 +1,492 @@
+"""Mask clean-up for the edit layer: fill holes, remove specks, grow to the object's edges, select by color range."""
+
+from __future__ import annotations
+
+from typing import Optional
+
+import cv2
+import numpy as np
+
+
+def _small_components(mask: np.ndarray, max_area: int, skip_border: bool, keep_largest: bool = False) -> np.ndarray:
+    """Pixels of 8-connected components of *mask* with area <= *max_area*."""
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    if n <= 1:
+        return np.zeros(mask.shape, bool)
+    h, w = mask.shape
+    small = np.zeros(n, bool)
+    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    for i in range(1, n):
+        if keep_largest and i == largest:
+            continue  # never erase the object itself, however small
+        x, y, bw, bh, area = stats[i]
+        if area > max_area:
+            continue
+        if skip_border and (x == 0 or y == 0 or x + bw == w or y + bh == h):
+            continue  # background touching the image edge is not a hole
+        small[i] = True
+    return small[labels]
+
+
+def fill_holes(mask: np.ndarray, max_area: int) -> np.ndarray:
+    """Fill background regions of at most *max_area* px fully enclosed by the mask."""
+    m = mask.astype(bool)
+    if max_area <= 0 or not m.any():
+        return m.copy()
+    return m | _small_components(~m, max_area, skip_border=True)
+
+
+def remove_specks(mask: np.ndarray, max_area: int) -> np.ndarray:
+    """Drop separate pieces of at most *max_area* px (the largest piece always stays)."""
+    m = mask.astype(bool)
+    if max_area <= 0 or not m.any():
+        return m.copy()
+    return m & ~_small_components(m, max_area, skip_border=False, keep_largest=True)
+
+
+def fill_holes_and_specks(mask: np.ndarray, max_area: int) -> np.ndarray:
+    """Fill enclosed holes and drop isolated specks of at most *max_area* pixels.
+
+    Holes are background regions fully surrounded by the mask (not touching
+    the image border); specks are small separate pieces of the mask. Larger
+    holes (e.g. the inside of a ring) and larger pieces are kept.
+    """
+    m = mask.astype(bool)
+    if max_area <= 0 or not m.any():
+        return m.copy()
+    out = m | _small_components(~m, max_area, skip_border=True)
+    out &= ~_small_components(out, max_area, skip_border=False, keep_largest=True)
+    return out
+
+
+def _gmm_log_density(model: np.ndarray, pixels: np.ndarray) -> np.ndarray:
+    """Log density of *pixels* (N, 3) under an OpenCV GrabCut color model (1, 65).
+
+    Layout (opencv grabcut.cpp): 5 weights, 5 means (3), 5 covariances (3x3).
+    """
+    model = model.reshape(-1)
+    weights, means, covs = model[:5], model[5:20].reshape(5, 3), model[20:65].reshape(5, 3, 3)
+    total = np.zeros(len(pixels))
+    for w, mu, cov in zip(weights, means, covs, strict=True):
+        if w <= 0:
+            continue
+        cov = cov + np.eye(3) * 1e-3
+        det = np.linalg.det(cov)
+        if det <= 0:
+            continue
+        d = pixels - mu
+        maha = np.einsum("ni,ij,nj->n", d, np.linalg.inv(cov), d)
+        total += w * np.exp(-0.5 * maha) / np.sqrt((2 * np.pi) ** 3 * det)
+    return np.log(total + 1e-300)
+
+
+def grow_to_edges(
+    image: np.ndarray, mask: np.ndarray, max_grow: int, sensitivity: int = 50, iterations: int = 4
+) -> np.ndarray:
+    """Grow *mask* outward, by at most *max_grow* px, to where the object's colors end.
+
+    GrabCut on a crop around the mask learns the object's and the surrounding
+    background's colors: the mask is sure foreground, a band of *max_grow* px
+    around it is "probably background" and everything beyond is sure
+    background. A band pixel joins the mask when its color is more likely
+    object than background; *sensitivity* (0-100, default 50) shifts that
+    decision — higher grows further into similar colors, lower stops sooner.
+    Only growth connected to the mask is kept, and the mask never shrinks.
+    """
+    m = mask.astype(bool)
+    if max_grow <= 0 or not m.any():
+        return m.copy()
+    h, w = m.shape
+    x, y, bw, bh = cv2.boundingRect(m.astype(np.uint8))
+    pad = max_grow + 8
+    x0, y0, x1, y1 = max(0, x - pad), max(0, y - pad), min(w, x + bw + pad), min(h, y + bh + pad)
+    crop = m[y0:y1, x0:x1]
+    img = np.ascontiguousarray(image[y0:y1, x0:x1, :3])
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * max_grow + 1, 2 * max_grow + 1))
+    band = (cv2.dilate(crop.astype(np.uint8), k) > 0) & ~crop
+    gc = np.full(crop.shape, cv2.GC_BGD, np.uint8)
+    gc[band] = cv2.GC_PR_BGD
+    gc[crop] = cv2.GC_FGD
+    if not (gc == cv2.GC_BGD).any():
+        return m.copy()  # the band covers the whole crop: nothing to learn the background from
+    bgd, fgd = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+    cv2.grabCut(img, gc, None, bgd, fgd, iterations, cv2.GC_INIT_WITH_MASK)
+    # per band pixel: log p(object color) - log p(background color), smoothed so that
+    # the decision follows regions rather than single noisy pixels
+    px = img[band].astype(np.float64)
+    ratio = np.zeros(crop.shape, np.float32)
+    ratio[band] = np.clip(_gmm_log_density(fgd, px) - _gmm_log_density(bgd, px), -50, 50)
+    ratio = cv2.GaussianBlur(ratio, (0, 0), 1.5)
+    threshold = (50 - int(sensitivity)) / 8.0  # 50 -> 0 (equal odds); 100 -> -6.25; 0 -> +6.25
+    grown = crop | (band & (ratio > threshold))
+    grown = cv2.morphologyEx(grown.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
+    grown |= crop
+    # keep only the pieces that touch the original mask
+    n, labels = cv2.connectedComponents(grown.astype(np.uint8), connectivity=8)
+    keep = np.zeros(n, bool)
+    keep[np.unique(labels[crop])] = True
+    keep[0] = False
+    out = m.copy()
+    out[y0:y1, x0:x1] |= keep[labels]
+    return out
+
+
+def within(region: np.ndarray | None, before: np.ndarray, after: np.ndarray) -> np.ndarray:
+    """*after* inside *region*, *before* outside it (the whole of *after* without a region)."""
+    if region is None or region.shape != before.shape:
+        return after
+    return np.where(region, after, before)
+
+
+def grow_mask(mask: np.ndarray, px: int) -> np.ndarray:
+    """Every pixel within *px* of the mask (a round dilation)."""
+    m = mask.astype(bool)
+    if px <= 0 or not m.any():
+        return m.copy()
+    dist = cv2.distanceTransform((~m).astype(np.uint8), cv2.DIST_L2, 5)
+    return dist <= px
+
+
+def shrink_mask(mask: np.ndarray, px: int) -> np.ndarray:
+    """The mask without a *px*-wide rim (a round erosion)."""
+    m = mask.astype(bool)
+    if px <= 0 or not m.any():
+        return m.copy()
+    # edge padding: where the mask runs off the image, the image border is not an edge of it
+    dist = cv2.distanceTransform(np.pad(m, 1, mode="edge").astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    return dist > px
+
+
+def close_gaps(mask: np.ndarray, gap: int) -> np.ndarray:
+    """Fill gaps up to *gap* px wide between parts of the mask, and narrow U-shaped notches cut into it
+    (a round morphological closing: grow by half the gap, then shrink back). Only adds: what the mask
+    covers stays, and wide bays or anything farther than the gap are left alone."""
+    m = mask.astype(bool)
+    r = max(1, int(round(gap / 2)))
+    if gap <= 0 or not m.any():
+        return m.copy()
+    # padded so the image border does not count as mask when growing, nor as an edge when shrinking
+    pad = r + 2
+    grown = grow_mask(np.pad(m, pad), r)
+    closed = shrink_mask(grown, r)[pad:-pad, pad:-pad]
+    return m | closed
+
+
+
+def near_edge(mask: np.ndarray, band: int) -> np.ndarray:
+    """Pixels within *band* px of the mask's edge, on either side (everything when *band* <= 0)."""
+    m = mask.astype(bool)
+    if band <= 0:
+        return np.ones(m.shape, bool)
+    outside = cv2.distanceTransform((~m).astype(np.uint8), cv2.DIST_L2, 5)
+    inside = cv2.distanceTransform(np.pad(m, 1, mode="edge").astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    return np.where(m, inside, outside) <= band
+
+
+def _lab_distance2(lab: np.ndarray, samples, scales=None) -> Optional[np.ndarray]:
+    """Squared Lab distance from every pixel to the nearest of *samples* (RGB); None without samples. *scales*:
+    one factor per sample on its squared distance (a color with its own tolerance, p167)."""
+    if not len(samples):
+        return None
+    refs = cv2.cvtColor(np.array([samples], np.uint8), cv2.COLOR_RGB2LAB)[0].astype(np.float32)
+    refs[:, 0] *= 100 / 255
+    d = None
+    for i, ref in enumerate(refs):
+        r = ((lab - ref) ** 2).sum(-1)
+        if scales is not None:
+            r *= scales[i]
+        d = r if d is None else np.minimum(d, r)
+    return d
+
+
+def select_range(
+    image: np.ndarray,
+    samples=(),
+    tolerance: float = 20,
+    use_color: bool = True,
+    brightness: tuple = (0, 255),
+    use_brightness: bool = False,
+    not_color: bool = False,
+    not_brightness: bool = False,
+    samples_out=(),
+    tolerance_out: Optional[float] = None,
+    with_parts: bool = False,
+    join: str = "or",
+    tolerances=None,
+):
+    """Pixels like the picked colors (Photoshop's Color Range, roughly), on either or both of:
+
+    - color: Lab distance (lightness, hue and saturation) within *tolerance* of any of the *samples* (RGB).
+      Lightness counts (p78): with it left out, white sky and dark gray-green leaves were both "colorless"
+      and 40-50 % of the tree matched a whitish sky at 20.
+      *samples_out* (BC-P4 b, p98) are colors to leave out: a pixel within *tolerance_out* of one of them is
+      claimed by it. Where a pixel is near both kinds, the **nearer** one wins (a tie: left out), so a leaf pixel
+      close to the leaf color is kept even inside a cloud color's tolerance. Left-out colors alone: every pixel
+      they do not claim (the same as Not on those colors).
+      *tolerances* (p167): one per sample, in place of *tolerance* for it (the sky's colors picked per dataset,
+      each widened only as far as it stays off the tree, src/core/sky_blue.py).
+    - brightness: gray level within *brightness* (lo, hi), 0-255.
+
+    *not_color* / *not_brightness* turn that condition around (BC-P4 a): far from every picked color / outside
+    the range. Not touches the picked colors only: left-out colors leave out either way, and with no picked
+    colors Not does nothing.
+    *join* (p101): ``"or"`` = A is what **either** condition catches (two ways of catching the same thing, e.g.
+    the sky by its blue and the clouds by their brightness, add up); ``"and"`` = both must hold (bright leaves
+    = "brightness, Not the sky's colors"). The left-out colors are taken out of that at the end, so "brightness
+    less the sky's colors" works either way. Nothing in use (and nothing left out): nothing is selected.
+    *with_parts*: return ``(selection, overlap, color)``: also where both kinds of colors claim a pixel (decided
+    by the nearer one) and what the color condition alone takes (None when it is not in use), so a condition that
+    takes everything or nothing can be pointed out (p99).
+    """
+    img = np.ascontiguousarray(image[..., :3])
+    shape = img.shape[:2]
+    color_on = use_color and (len(samples) > 0 or len(samples_out) > 0)
+    overlap = np.zeros(shape, bool)
+    near = None  # what the color condition alone takes (reported, p99)
+    conds = []  # the conditions in use, joined by *join*
+    out = None  # what the left-out colors take out at the end
+    if color_on:
+        lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB).astype(np.float32)
+        lab[..., 0] *= 100 / 255  # L* in 0-100 like a*, b* (OpenCV scales it to 0-255)
+        scales = None
+        if tolerances is not None and len(tolerances) == len(samples):  # each one's own, as *tolerance* reads it
+            scales = [(float(tolerance) / max(float(t), 0.5)) ** 2 for t in tolerances]
+        d_in, d_out = _lab_distance2(lab, samples, scales), _lab_distance2(lab, samples_out)
+        tol_out = tolerance if tolerance_out is None else tolerance_out
+        claimed = d_out <= float(tol_out) ** 2 if d_out is not None else None
+        if d_in is not None:
+            near_in = d_in <= float(tolerance) ** 2
+            if not_color:  # Not turns the picked colors around only; left-out colors still leave out (p99)
+                near, out = ~near_in, claimed
+            else:
+                near = near_in
+                if claimed is not None:  # near both kinds: the nearer one wins; a tie: left out
+                    overlap = near_in & claimed
+                    out = claimed & ~(near_in & (d_in < d_out))
+            conds.append(near)
+        elif claimed is not None:  # left-out colors only: everything they do not claim
+            near, out = ~claimed, claimed
+    if use_brightness:
+        lo, hi = sorted(brightness)
+        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+        inside = (gray >= lo) & (gray <= hi)
+        conds.append(~inside if not_brightness else inside)
+    if conds:
+        sel = conds[0].copy()
+        for c in conds[1:]:
+            sel = (sel & c) if join == "and" else (sel | c)
+    else:  # left-out colors alone: everything else; nothing in use: nothing
+        sel = np.full(shape, out is not None)
+    if out is not None:
+        sel &= ~out
+    return (sel, overlap, near) if with_parts else sel
+
+
+# --- By Color as a whole (the app's auto tool and the ``sky --color-preset`` command, p109) ------------------
+
+RANGE_KEYS = ("color_samples", "color_tol", "color_tols", "color_use", "color_not", "color_samples_out", "color_tol_out",
+              "bright_range", "bright_use", "bright_not", "range_join", "color_invert")
+
+
+def range_selection(image: np.ndarray, settings: dict, with_parts: bool = False, where: Optional[np.ndarray] = None):
+    """By Color's A: the picked colors (less the left-out ones, the nearer wins) and / or the brightness range,
+    each maybe turned around (Not), joined by Or (default) / And (p101), less the left-out colors, then Swap.
+    *with_parts*: ``(A, overlap, color)``, see :func:`select_range`. *where* (a mask, no *with_parts*): worked out
+    only there, False elsewhere; every step is per pixel, so the same values there as the whole image's (the sky's
+    finish needs only By Color's bands: 2.3 of its 4.5 s a 3840² frame went on Lab distances everywhere, p223)."""
+    if where is not None:
+        ys, xs = np.nonzero(where)
+        out = np.zeros(where.shape, bool)
+        if len(ys):
+            out[ys, xs] = range_selection(np.ascontiguousarray(image[ys, xs][:, None, :3]), settings)[:, 0]
+        return out
+    sel, overlap, color = select_range(image, settings.get("color_samples", ()), settings.get("color_tol", 20),
+                                settings.get("color_use", True), settings.get("bright_range", (0, 255)),
+                                settings.get("bright_use", False), settings.get("color_not", False),
+                                settings.get("bright_not", False), settings.get("color_samples_out", ()),
+                                settings.get("color_tol_out"), with_parts=True,
+                                join=settings.get("range_join", "or"), tolerances=settings.get("color_tols"))
+    if settings.get("color_invert", False):  # Swap A / B
+        sel = ~sel
+    return (sel, overlap, color) if with_parts else sel
+
+
+def apply_by_color(base: np.ndarray, image: np.ndarray, settings: dict, sel: Optional[np.ndarray] = None,
+                   area: Optional[np.ndarray] = None) -> np.ndarray:
+    """By Color on *base* (*image* RGB, same size): A = the selection, B = the rest, both only inside the Near edge
+    area (``color_band`` px around *base*'s edge, or anywhere); Changes: Add puts A in, Remove takes B out, both
+    does both. *sel*: A when it is already worked out (:func:`range_selection`); *area*: the Near edge area when it
+    is (:func:`near_edge` of *base* and the band)."""
+    band = settings.get("color_band", 30) if settings.get("color_band_on", True) else 0  # 0: anywhere
+    if sel is None:
+        sel = range_selection(image, settings)
+    if area is None:
+        area = near_edge(base, band)
+    a, b = sel & area, ~sel & area
+    action = settings.get("color_action", "both")
+    if action == "add":
+        return base | a
+    if action == "remove":
+        return base & ~b
+    return (base | a) & ~b
+
+
+# The tree tips rule (p110) and its test on what SAM2 put back (p181) are gone since p194: with By Color twice (p192)
+# they changed the 0022 truth by spill 1.11 -> 1.05 %, missed 0.72 -> 0.76 %.
+
+
+# p196: the px values of the sky's finish (By Color's band, SAM2's tiles, the floaters, outside trees, SAM3 sky's
+# shrink) were measured on 3840 px frames (OSMO 360). On another size they are scaled by its longer side / this,
+# areas by its square: a 640 px webcam frame with a 30 px band (60 the second time) lost most of its sky (SkyFinder
+# camera 4679, missed 46 %; 305 frames of 23 cameras: missed 4.42 -> 1.45 %, the band alone scaled)
+SKY_REF_SIDE = 3840
+
+
+def sky_scale(shape) -> float:
+    """How much the sky finish's px values (set for a :data:`SKY_REF_SIDE` px frame) are scaled on an image of
+    *shape*: its longer side / SKY_REF_SIDE."""
+    return max(shape[:2]) / SKY_REF_SIDE
+
+
+SKY_FLOATERS = {"max_area": 3000, "far": 32, "big": 20000, "blue": 15, "crowd": 20, "crowd_reach": 64,
+                "line": 24, "line_ratio": 5.0}
+
+
+def sky_floaters(sky: np.ndarray, image: np.ndarray, max_area: int = 3000, far: float = 32, big: int = 20000,
+                 blue: float = 15, crowd: int = 20, crowd_reach: int = 64, line: float = 24,
+                 line_ratio: float = 5.0) -> np.ndarray:
+    """Floaters to fill in a sky mask (p181): not-sky islands (8-connected) under *max_area* px whose every px is
+    over *far* px from a big not-sky region (*big* px or more: the trees, the ground) and whose median B - R is at
+    least *blue* (cloud shadows, deep blue streaks, lens flare lines By Color left out; gray-green leaves hanging
+    in the sky stay). SAM2 does not bring these back: their tiles are 99-100 % sky (no click) and SAM2 keeps the
+    darker streaks apart. Left as they are: an island with *crowd* or more other small not-sky islands within
+    *crowd_reach* px (twigs at a sparse tree's edge, its canopy in pieces so no big region is near; 0022 00489), and
+    a thin line (longer side *line* px or more and *line_ratio* times its mean width: power lines; the flare lines
+    on the lens rim are left too, the lens mask's margin covers them). On the 0022 / 0015 key frames (p181 run):
+    truth crops 65 px of sky and 136 of tree filled without the two rules, the tree px all twigs of 00489.
+    The px values are for a 3840 px frame, scaled to *sky*'s size (:func:`sky_scale`, p196)."""
+    s = sky_scale(sky.shape)
+    max_area, big, far, line = max_area * s * s, big * s * s, far * s, line * s
+    crowd_reach = max(1, round(crowd_reach * s))
+    m = sky.astype(bool)
+    n, lab, st, _ = cv2.connectedComponentsWithStats((~m).astype(np.uint8), connectivity=8)
+    out = np.zeros(m.shape, bool)
+    if n <= 1:
+        return out
+    area = st[:, cv2.CC_STAT_AREA]
+    large = area >= big
+    large[0] = False  # label 0 is the sky
+    piece = ~large
+    piece[0] = False
+    small = np.flatnonzero(area < max_area)
+    small = small[small > 0]
+    if not len(small):
+        return out
+    dist = cv2.distanceTransform((~large[lab]).astype(np.uint8), cv2.DIST_L2, 5)
+    img = image[..., :3]
+    H, W = m.shape
+    for i in small:
+        x, y, w, h = st[i, :4]
+        sl = (slice(y, y + h), slice(x, x + w))
+        part = lab[sl] == i
+        if dist[sl][part].min() <= far:
+            continue
+        px = img[sl][part].astype(np.int16)
+        if np.median(px[:, 2] - px[:, 0]) < blue:
+            continue
+        near = lab[max(0, y - crowd_reach):min(H, y + h + crowd_reach), max(0, x - crowd_reach):min(W, x + w + crowd_reach)]
+        ids = np.unique(near)
+        if int(piece[ids].sum()) - 1 >= crowd:  # itself not counted
+            continue
+        if area[i] >= line / line_ratio:
+            ys, xs = np.nonzero(part)
+            long = max(cv2.minAreaRect(np.stack([xs, ys], 1).astype(np.float32))[1])
+            if long >= line and long * long >= line_ratio * area[i]:  # long / (area / long)
+                continue
+        out[sl] |= part
+    return out
+
+
+# p192, an option: on 0022's truth frames 3,056 of the 4,004 px of white flowers the model and By Color made sky
+# (00957) came out and nothing else there; elsewhere 14-3,031 px a frame, mostly real sky in wide gaps between trees
+# (SAM3 takes trees one by one, a gap between two is in neither) and lens rim flare. Brightness and color do not
+# tell the flowers from the sky in the gaps (both white, the gaps tinted yellow-green by the leaves); SAM3 finds no
+# flower or bush there (13 prompts), only tree, foliage and grass
+OUTSIDE_TREES = {"far": 150, "grow": 21, "labels": ("tree", "foliage"), "threshold": 0.5}
+
+
+def far_outside_trees(sky: np.ndarray, trees: np.ndarray, far: float = 150, grow: int = 21) -> np.ndarray:
+    """Sky pieces to take out of *sky* (p192): the ones apart from its largest piece (8-connected) by more than
+    *far* px whose larger half is outside *trees* (what SAM3 finds for trees, grown *grow* px). The sky seen through
+    a tree's canopy is inside it and stays; a bright patch on the ground (white flowers) is not. *far* and *grow*
+    are for a 3840 px frame, scaled to *sky*'s size (:func:`sky_scale`, p196)."""
+    s = sky_scale(sky.shape)
+    far, grow = far * s, round(grow * s)
+    m = sky.astype(bool)
+    out = np.zeros(m.shape, bool)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), connectivity=8)
+    if n <= 2:
+        return out
+    big = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+    dist = cv2.distanceTransform((lab != big).astype(np.uint8), cv2.DIST_L2, 5)
+    t = trees.astype(bool)
+    if grow > 0:
+        t = cv2.dilate(t.astype(np.uint8), np.ones((2 * grow + 1, 2 * grow + 1), np.uint8)) > 0
+    for i in range(1, n):
+        if i == big:
+            continue
+        x, y, w, h = st[i, :4]
+        sl = (slice(y, y + h), slice(x, x + w))
+        part = lab[sl] == i
+        if dist[sl][part].min() > far and t[sl][part].mean() < 0.5:
+            out[sl] |= part
+    return out
+
+
+SKY_WIRES = {"kernel": 9, "dark": 12, "faint": 6, "length": 55, "near": 2}
+
+
+def sky_wires(sky: np.ndarray, image: np.ndarray, grow: float = 4, kernel: int = 9, dark: int = 12, faint: int = 6,
+              length: float = 55, near: int = 2) -> np.ndarray:
+    """Power lines to take out of *sky* (p249, a 2:1 pano): thin dark lines on it. A pixel darker than its
+    neighbours by over *dark* levels (black-hat, *kernel* px: lines narrower than it) on the sky or within *near*
+    px of it, kept where it runs straight over *length* px in one of 12 directions (cloud specks do not), then
+    grown along what is darker by over *faint* (the fainter stretches of the same wires) and by *grow* px.
+    *length* and *grow* are for a 3840 px frame (:func:`sky_scale`). One frame of it: 2.6 % of the frame taken out,
+    the sky's wires all; 0022's cloudy fisheye sky: 0.003-0.013 %."""
+    s = sky_scale(sky.shape)
+    m = sky.astype(bool)
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) if image.ndim == 3 else image
+    bh = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel, kernel)))
+    on = cv2.dilate(m.astype(np.uint8), np.ones((2 * near + 1, 2 * near + 1), np.uint8)) > 0
+    line = ((bh > dark) & on).astype(np.uint8)
+    l = max(9, int(round(length * s)))
+    wire = np.zeros(m.shape, bool)
+    for ang in range(0, 180, 15):
+        se = np.zeros((l, l), np.uint8)
+        c, r = l // 2, np.radians(ang)
+        dx, dy = np.cos(r) * c, np.sin(r) * c
+        cv2.line(se, (int(round(c - dx)), int(round(c - dy))), (int(round(c + dx)), int(round(c + dy))), 1, 1)
+        wire |= cv2.morphologyEx(line, cv2.MORPH_OPEN, se) > 0
+    low = (bh > faint) & on
+    n, lab = cv2.connectedComponents(low.astype(np.uint8), connectivity=8)
+    hit = np.zeros(n, bool)
+    hit[np.unique(lab[wire & low])] = True
+    hit[0] = False
+    wire |= hit[lab]
+    g = int(round(grow * s))
+    if g > 0:
+        wire = cv2.dilate(wire.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1, 2 * g + 1))) > 0
+    return wire & m
+
+
+def color_settings(values: dict) -> dict:
+    """A By Color preset as saved (lists, from JSON) in the form the functions above take (tuples)."""
+    v = dict(values)
+    for k in ("color_samples", "color_samples_out"):
+        if k in v:
+            v[k] = tuple(tuple(int(x) for x in c) for c in v[k])
+    if "bright_range" in v:
+        v["bright_range"] = tuple(int(x) for x in v["bright_range"])
+    return v
+
