@@ -38,6 +38,8 @@ python run_recipe.py <frames> --recipe C3 --out runs/C3 --holdout test_views.txt
 | seed | depth points cast from the depth maps, kept where neighbouring views agree (C2, C3) | `pipeline/seed_depth.py` |
 | train | 30,000 steps, normal and depth supervision from step 15,000, cap 2 M splats | `spirula train` |
 
+The ablations and the other starting points (MVS, RoMa) are in `ABLATIONS.md`.
+
 Each stage is skipped when its result is in the run folder. `--redo <stage>` makes it and the later ones again,
 `--until <stage>` stops after it, `--adopt sfm=<sparse/0>` (also `frames`, `masks`, `masks_sfm`, `sky_masks`,
 `geometry`) uses a result made elsewhere. The command lines each stage ran are in `<run>/logs/`.

@@ -50,10 +50,11 @@ The code of the paper's measurements with the paths made into arguments; compare
 | reference depth | `build_reference.py`, 940 faces, from the paper's CasDiffMVS and Solv3R maps | every per-face map the same |
 | reference points | `build_reference.py`, one per voxel | 2,167,761 points (paper: 2,167,776); 99 % within 0.02 voxel of a paper point, the farthest 1.0. The paper's 0022 points were made from the maps stored as float16, this script uses them before rounding |
 | reference normals | `ref_normals.py` on the paper's points | every array the same (732,361 points) |
+| other starting points | `seed_from_points.py` (MVS, RoMa) and `seed_depth.py` with A1's settings, 0022 | the paper's `seed.ply`, byte for byte (`ABLATIONS.md`) |
 | sky mask accuracy | `eval/sky_truth.py`, 12 crops, run C1's masks | runs; pooled IoU 0.985 |
 | not run here | `casdiff_run.py`, `solv3r_faces.py`, the sky render with depth (GPU) | arguments and paths changed only |
 
 ## Anonymous copy
 
-All 71 .py files of the original were compared with this copy as syntax trees, docstrings and comments left out: the same
+All 71 .py files of the original were compared with this copy (before `seed_from_points.py` and the `min_agree = 0` case were added) as syntax trees, docstrings and comments left out: the same
 but for five strings (the tool's name in two texts, a log file name, a report path, an example path in an error message).

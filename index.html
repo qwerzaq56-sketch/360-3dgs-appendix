@@ -264,11 +264,16 @@ button[aria-pressed=true]{background:var(--fg);color:var(--bg);border-color:var(
 <p>코드와 학습기 포크는 이 페이지와 같은 저장소의 <code>code/</code> 폴더에 있다. 한 번에 받으려면 <a href="code.zip">code.zip</a>을 쓴다. 쓰는 법은 <a href="code/README.md">code/README.md</a>에 적었다. 부록의 절과는 다음과 같이 대응한다.</p>
 <ul>
 <li><b>A · B</b> 전처리: <code>masking/</code>(마스크 명령줄과 프리셋), <code>pipeline/</code>(하늘 점 · 바닥 아래 점 거르기, 하늘 파노라마, 깊이 시작점), <code>recipes/</code>(C0–C3 설정)</li>
+<li><b>C</b> 절제 조건과 MVS · RoMa 비교: <code>ABLATIONS.md</code>(실행 명령), <code>seed_from_points.py</code>(다른 방법의 점을 같은 방식으로 솎기)</li>
 <li><b>C</b> 평가: <code>eval/</code>(시험 뷰, 렌더, 화질 지표, 조건 비교, 하늘 마스크 정확도)</li>
 <li><b>D</b> OSPC: <code>ospc/</code>(하늘과 바닥 OSPC, 어긋남 지도, 바닥 기준 표면 만들기)</li>
 <li><b>학습기 포크</b>: <code>trainer/</code>(공개판 Spirula 2026.10.6에 적용하는 패치 두 개와 적용 방법, GPL-3.0)</li>
 </ul>
-<p>촬영 데이터와 마스크는 아직 올리지 않았다. 준비되는 대로 이 자리에 주소를 넣는다.</p>
+<h3>촬영 데이터와 마스크</h3>
+<p>두 장면의 프레임 710장과 마스크, SfM 모델, 시험 뷰 목록은 이 저장소의 릴리스(Releases)에 있다. 심사 중에는 저자의 계정이 드러나 주소를 적지 않으며, 게재 후 밝힌다. 형식은 <code>sample/</code> 폴더의 예시(장면마다 같은 시각의 두 렌즈)로 볼 수 있다. 데이터의 이용 조건은 CC BY-NC 4.0이다.</p>
+<figure><a href="img/sample.jpg"><img src="img/sample.jpg" loading="lazy" alt="0022와 0015의 예시 프레임 두 렌즈, 학습 마스크, 하늘 마스크"></a>
+<figcaption><b>그림 S3.</b> 공개 데이터의 예시. 위는 0022, 아래는 0015. 왼쪽부터 cam0, cam1, cam0의 학습 마스크(검정 = 학습에서 뺌), cam0의 하늘 마스크(흰색 = 하늘).</figcaption></figure>
+<p>공개한 프레임은 사람과 차량 번호판을 회색으로 칠한 것이고, 논문의 실험은 칠하기 전 프레임으로 했다. 가까운 사람은 학습 마스크가 이미 빼는 영역이지만, 마스크가 놓친 먼 행인도 함께 칠했다. 이 프레임으로 다시 학습해 비교하지는 않았다.</p>
 </section>
 
 <section id="ref">

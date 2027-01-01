@@ -1,0 +1,8 @@
+# Ablation A1: C3 with the depth points' two checks off (neighbouring views agreeing, free space seen past the point).
+base = "C3.toml"
+name = "A1"
+title = "C3, depth points not checked against neighbouring views"
+
+[seed]
+min_agree = 0
+veto = 0

@@ -163,6 +163,8 @@ def depth_points(view: Path, p: dict, log=print, sparse: Path | None = None,
                 agree += ok & (np.abs(e) < TOL)
                 against += ok & (e > TOL)            # j sees past where the point should be
             good = (agree >= MIN_AGREE) & (agree > against)
+            if not MIN_AGREE:                        # min_agree = 0: no agreement asked at all (ablation A1)
+                good[:] = True
             if VETO:                                 # free space: frames that see clearly past the point remove it
                 seen_past = np.zeros(len(P), np.int32); seen_ok = np.zeros(len(P), np.int32)
                 gi = np.nonzero(good)[0]

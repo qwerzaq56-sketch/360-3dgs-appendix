@@ -1,0 +1,8 @@
+# Ablation A4: C3 without the normal and depth supervision in training (the starting points stay).
+base = "C3.toml"
+name = "A4"
+title = "C3, no geometry supervision"
+
+[train]
+normal_weight = 0
+depth_weight = 0
